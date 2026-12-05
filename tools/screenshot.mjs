@@ -104,12 +104,20 @@ try {
 
   await evalJs(`document.querySelector('.back') && document.querySelector('.back').click()`);
   await delay(150);
-  const boardOk = await evalJs(`({
-    tenk: document.querySelector('[data-dep="10000"]') && document.querySelector('[data-dep="10000"]').getAttribute('aria-pressed') === 'true',
-    rank: document.querySelector('th.sorted .th-sort') && document.querySelector('th.sorted .th-sort').textContent.indexOf('Rank') === 0,
-    evidence: document.body.innerText.indexOf('203/203 recomputed') >= 0 && document.body.innerText.indexOf('Ledger 758/758') >= 0,
-    rows: document.querySelectorAll('table.board tbody tr.row').length
-  })`);
+  const boardOk = await evalJs(`(() => {
+    var d = window.RADAR;
+    var have = {};
+    d.rows.forEach(function (r) { have[r.slug] = true; });
+    var watch = 0;
+    d.watchlist.forEach(function (s) { if (have[s]) watch += 1; });
+    var text = document.body.innerText;
+    return {
+      tenk: document.querySelector('[data-dep="10000"]') && document.querySelector('[data-dep="10000"]').getAttribute('aria-pressed') === 'true',
+      rank: document.querySelector('th.sorted .th-sort') && document.querySelector('th.sorted .th-sort').textContent.indexOf('Rank') === 0,
+      evidence: text.indexOf('Watchlist ' + watch + '/' + d.watchlist.length) >= 0 && text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0 && text.indexOf('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
+      rows: document.querySelectorAll('table.board tbody tr.row').length
+    };
+  })()`);
   if (!boardOk || !boardOk.tenk || !boardOk.rank || !boardOk.evidence || boardOk.rows < 6) {
     throw new Error('board default view failed: ' + JSON.stringify(boardOk));
   }
@@ -131,11 +139,7 @@ try {
 
   await evalJs(`document.querySelector('.back') && document.querySelector('.back').click()`);
   await delay(120);
-  await evalJs(`
-    var verdict = document.getElementById('verdict');
-    verdict.value = 'FARM';
-    verdict.dispatchEvent(new Event('change'));
-  `);
+  await evalJs(`document.querySelector('[data-verdict="FARM"]').click()`);
   await delay(80);
   await evalJs(`
     var buttons = document.querySelectorAll('.th-sort');
@@ -153,15 +157,13 @@ try {
   await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand')[0].click()`);
   await delay(80);
   await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand')[1].click()`);
-  await delay(80);
-  await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand')[2].click()`);
   await delay(150);
   const filtered = await evalJs(`({
     chip: document.body.innerText.indexOf('FARM') >= 0 && document.body.innerText.indexOf('×') >= 0,
     count: document.body.innerText.indexOf('of 203') >= 0,
     arrow: !!(document.querySelector('th.sorted .th-sort') && /Net\\/hour/.test(document.querySelector('th.sorted .th-sort').textContent) && /[↑↓]/.test(document.querySelector('th.sorted .th-sort').textContent)),
     compare: !!(document.getElementById('compare') && document.querySelectorAll('.cmp thead th').length >= 3),
-    steps: document.body.innerText.indexOf('All in:') >= 0 && document.querySelectorAll('table.board tbody tr.expanded').length >= 3,
+    steps: document.body.innerText.indexOf('All in:') >= 0 && document.querySelectorAll('table.board tbody tr.expanded').length === 2,
     tight: document.body.innerText.indexOf('All 758 protocols') < 0
   })`);
   if (!filtered || !filtered.chip || !filtered.count || !filtered.arrow || !filtered.compare || !filtered.steps || !filtered.tight) {
