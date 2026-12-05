@@ -7,12 +7,14 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
+import { applyState } from './states.mjs';
 
+const snapPath = process.argv[3] || '';
+if (!snapPath) throw new Error('snapshot path required');
 const outDir = resolve(process.argv[2] || 'out');
 const pageUrl = pathToFileURL(resolve(outDir, 'dashboard/index.html')).href;
 const chromeBin = process.env.CHROME || 'google-chrome';
 const port = 9335;
-const snapPath = process.argv[3] || '';
 
 const chrome = spawn(chromeBin, [
   '--headless=new',
@@ -26,17 +28,69 @@ const chrome = spawn(chromeBin, [
 ], { stdio: 'ignore' });
 
 const CLIP = `(() => {
-  var sels = ['td', 'th', 'button', '.pill', '.mini', '.chip'];
+  var sels = ['td', 'th', 'button', '.pill', '.mini', '.chip', '.tabs button', '.cmp td', '.ladder li', '.panel', '.next-row button', '.legend li'];
   var bad = [];
   sels.forEach(function (sel) {
     document.querySelectorAll(sel).forEach(function (el) {
       if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) {
         var text = (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-        if (bad.length < 12) bad.push(sel + ' ' + el.scrollWidth + '>' + el.clientWidth + ' ' + text);
+        if (bad.length < 12) bad.push(sel + ' ' + el.scrollWidth + '>' + el.clientWidth + ' h ' + el.scrollHeight + '>' + el.clientHeight + ' ' + text);
       }
     });
   });
   return { n: bad.length, bad: bad };
+})()`;
+
+const GEOM = `(() => {
+  var row = document.querySelector('table.board tbody tr.row');
+  var top = row ? row.getBoundingClientRect().top : 9999;
+  var full = 0;
+  document.querySelectorAll('table.board tbody tr.row').forEach(function (tr) {
+    var r = tr.getBoundingClientRect();
+    if (r.top >= -0.5 && r.bottom <= 1440.5 && r.height > 8) full += 1;
+  });
+  return { top: Math.round(top), full: full };
+})()`;
+
+const OVERLAP = `(() => {
+  var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  var rects = [];
+  var node;
+  while ((node = walker.nextNode())) {
+    if (!node.nodeValue || !node.nodeValue.trim()) continue;
+    var range = document.createRange();
+    range.selectNodeContents(node);
+    var list = range.getClientRects();
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (r.width < 1 || r.height < 1) continue;
+      rects.push(r);
+    }
+  }
+  var bad = 0;
+  for (var a = 0; a < rects.length; a++) {
+    for (var b = a + 1; b < rects.length; b++) {
+      var A = rects[a], B = rects[b];
+      var w = Math.min(A.right, B.right) - Math.max(A.left, B.left);
+      var h = Math.min(A.bottom, B.bottom) - Math.max(A.top, B.top);
+      if (w > 1 && h > 1) bad += 1;
+    }
+  }
+  return bad;
+})()`;
+
+const GAPS = `(() => {
+  var bad = [];
+  document.querySelectorAll('.panel').forEach(function (panel) {
+    var last = panel.lastElementChild;
+    if (!last) return;
+    var gap = panel.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom;
+    if (gap > 60) {
+      var title = panel.querySelector('h2, h3');
+      bad.push(Math.round(gap) + ' ' + (title ? title.textContent : panel.className).slice(0, 40));
+    }
+  });
+  return bad;
 })()`;
 
 let ws;
@@ -100,50 +154,39 @@ try {
   const boot = await evalJs('!!(window.RADAR && window.RADAR.rows)');
   if (!boot) throw new Error('page has no radar data');
 
-  const boardClip = await evalJs(CLIP);
-  report('clip-board', boardClip.n === 0, boardClip.bad.join(' | '));
-
-  await evalJs(`location.hash = 'metalx-swap'`);
-  await delay(250);
-  const detailClip = await evalJs(CLIP);
-  report('clip-detail', detailClip.n === 0, detailClip.bad.join(' | '));
-
-  await evalJs(`document.querySelector('.back') && document.querySelector('.back').click()`);
-  await delay(150);
-  await evalJs(`
-    var verdict = document.getElementById('verdict');
-    if (verdict) { verdict.value = 'FARM'; verdict.dispatchEvent(new Event('change')); }
-    else {
-      var btn = document.querySelector('[data-verdict="FARM"]');
-      if (btn) btn.click();
+  for (const name of ['board', 'detail', 'filtered', 'comps', 'evidence']) {
+    await applyState(name, evalJs, delay);
+    const clip = await evalJs(CLIP);
+    report('clip-' + name, clip.n === 0, clip.bad.join(' | '));
+    const overlap = await evalJs(OVERLAP);
+    report('overlap-' + name, overlap === 0, String(overlap));
+    if (name === 'board') {
+      const geom = await evalJs(GEOM);
+      report('first-row', geom.top <= 700, String(geom.top));
+      report('rows-16', geom.full >= 16, String(geom.full));
     }
-  `);
-  await delay(80);
-  await evalJs(`
-    var buttons = document.querySelectorAll('.th-sort');
-    for (var i = 0; i < buttons.length; i++) {
-      if (buttons[i].textContent.indexOf('Net/hour') === 0) { buttons[i].click(); break; }
+    if (name === 'detail') {
+      const gaps = await evalJs(GAPS);
+      report('panel-gap', gaps.length === 0, gaps.join(' | '));
     }
-  `);
-  await delay(80);
-  const expandN = await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand').length`);
-  const nOpen = Math.min(2, expandN || 0);
-  for (let i = 0; i < nOpen; i++) {
-    await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand')[${i}].click()`);
-    await delay(60);
+    if (name === 'filtered') {
+      const expanded = await evalJs(`document.querySelectorAll('table.board tbody tr.expanded').length`);
+      report('expanded-count', expanded === 1, String(expanded));
+    }
   }
-  const filteredClip = await evalJs(CLIP);
-  const expanded = await evalJs(`document.querySelectorAll('table.board tbody tr.expanded').length`);
-  report('clip-filtered', filteredClip.n === 0, filteredClip.bad.join(' | '));
-  report('expanded-count', expanded === 1 || expanded === 2, String(expanded));
 
-  if (snapPath) {
+  {
     const { buildFarmSteps } = await import('../lib/model.ts');
     const snapshot = JSON.parse(readFileSync(snapPath, 'utf8'));
     const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-    await evalJs(`document.querySelector('.back') && document.querySelector('.back').click()`);
+    await applyState('board', evalJs, delay);
+    const ready = await evalJs(`!!document.getElementById('reset') && !!document.querySelector('[data-verdict=""]')`);
+    if (!ready) {
+      report('dollars', false, 'no reset');
+    } else {
+    await evalJs(`document.getElementById('reset').click()`);
     await delay(80);
-    await evalJs(`var clear = document.querySelector('.chip'); if (clear && clear.textContent.indexOf('FARM') >= 0) clear.click();`);
+    await evalJs(`var all = document.querySelector('[data-verdict=""]'); if (all && all.getAttribute('aria-pressed') !== 'true') all.click();`);
     await delay(80);
     const sample = await evalJs(`window.RADAR.rows.slice(0, 20).map(function (r) { return { slug: r.slug, age: r.age_days, name: r.name }; })`);
     let dollarOk = true;
@@ -192,6 +235,7 @@ try {
       if (!dollarOk) break;
     }
     report('dollars', dollarOk, dollarDetail);
+    }
     await evalJs(`location.hash = 'metalx-swap'`);
     await delay(200);
     const recorded = await evalJs(`(() => {

@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { applyState, boardAssert, filterAssert } from './states.mjs';
 
 const outDir = resolve(process.argv[2] || 'out');
 const pageUrl = pathToFileURL(resolve(outDir, 'dashboard/index.html')).href;
@@ -95,36 +96,20 @@ try {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, bytes);
     process.stdout.write(`screenshot: ${file} ${bytes.length} bytes q=${quality}\n`);
-    if (bytes.length > 400_000) throw new Error(`${name} is ${bytes.length} bytes`);
+    if (bytes.length > 340_000) throw new Error(`${name} is ${bytes.length} bytes`);
   }
 
   await open(pageUrl);
   const boot = await evalJs('({rows: !!(window.RADAR && window.RADAR.rows), text: document.body.innerText.slice(0, 80)})');
   if (!boot || !boot.rows) throw new Error(`page has no radar data: ${JSON.stringify(boot)}`);
 
-  await evalJs(`document.querySelector('.back') && document.querySelector('.back').click()`);
-  await delay(150);
-  const boardOk = await evalJs(`(() => {
-    var d = window.RADAR;
-    var have = {};
-    d.rows.forEach(function (r) { have[r.slug] = true; });
-    var watch = 0;
-    d.watchlist.forEach(function (s) { if (have[s]) watch += 1; });
-    var text = document.body.innerText;
-    return {
-      tenk: document.querySelector('[data-dep="10000"]') && document.querySelector('[data-dep="10000"]').getAttribute('aria-pressed') === 'true',
-      rank: document.querySelector('th.sorted .th-sort') && document.querySelector('th.sorted .th-sort').textContent.indexOf('Rank') === 0,
-      evidence: text.indexOf('Watchlist ' + watch + '/' + d.watchlist.length) >= 0 && text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0 && text.indexOf('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
-      rows: document.querySelectorAll('table.board tbody tr.row').length
-    };
-  })()`);
-  if (!boardOk || !boardOk.tenk || !boardOk.rank || !boardOk.evidence || boardOk.rows < 6) {
-    throw new Error('board default view failed: ' + JSON.stringify(boardOk));
-  }
+  await applyState('board', evalJs, delay);
+  const boardOk = await evalJs(boardAssert);
+  const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.farm && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
+  if (!boardPass) throw new Error('board default view failed: ' + JSON.stringify(boardOk));
   await shot('1-board.jpg');
 
-  await evalJs(`location.hash = 'metalx-swap'`);
-  await delay(250);
+  await applyState('detail', evalJs, delay);
   const detail = await evalJs(`({
     name: document.body.innerText.includes("MetalX"),
     farm: document.body.innerText.includes("FARM"),
@@ -137,38 +122,10 @@ try {
   }
   await shot('2-detail.jpg');
 
-  await evalJs(`document.querySelector('.back') && document.querySelector('.back').click()`);
-  await delay(120);
-  await evalJs(`document.querySelector('[data-verdict="FARM"]').click()`);
-  await delay(80);
-  await evalJs(`
-    var buttons = document.querySelectorAll('.th-sort');
-    for (var i = 0; i < buttons.length; i++) {
-      if (buttons[i].textContent.indexOf('Net/hour') === 0) { buttons[i].click(); break; }
-    }
-  `);
-  await delay(80);
-  await evalJs(`document.querySelector('table.board tbody tr.row td.pick input').click()`);
-  await delay(80);
-  await evalJs(`document.querySelectorAll('table.board tbody tr.row td.pick input')[1].click()`);
-  await delay(80);
-  await evalJs(`document.querySelectorAll('table.board tbody tr.row td.pick input')[2].click()`);
-  await delay(80);
-  await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand')[0].click()`);
-  await delay(80);
-  await evalJs(`document.querySelectorAll('table.board tbody tr.row .expand')[1].click()`);
-  await delay(150);
-  const filtered = await evalJs(`({
-    chip: document.body.innerText.indexOf('FARM') >= 0 && document.body.innerText.indexOf('×') >= 0,
-    count: document.body.innerText.indexOf('of 203') >= 0,
-    arrow: !!(document.querySelector('th.sorted .th-sort') && /Net\\/hour/.test(document.querySelector('th.sorted .th-sort').textContent) && /[↑↓]/.test(document.querySelector('th.sorted .th-sort').textContent)),
-    compare: !!(document.getElementById('compare') && document.querySelectorAll('.cmp thead th').length >= 3),
-    steps: document.body.innerText.indexOf('All in:') >= 0 && document.querySelectorAll('table.board tbody tr.expanded').length === 2,
-    tight: document.body.innerText.indexOf('All 758 protocols') < 0
-  })`);
-  if (!filtered || !filtered.chip || !filtered.count || !filtered.arrow || !filtered.compare || !filtered.steps || !filtered.tight) {
-    throw new Error('filtered view failed: ' + JSON.stringify(filtered));
-  }
+  await applyState('filtered', evalJs, delay);
+  const filtered = await evalJs(filterAssert);
+  const filterPass = filtered && filtered.farm && filtered.chain && filtered.arrow && filtered.rows >= 6 && filtered.expanded === 1 && filtered.cmpW > 0 && filtered.cmpW <= 760 && filtered.slack <= 40 && filtered.heldout && filtered.brier && filtered.ranks && filtered.order && filtered.watch && filtered.steps && filtered.ledger && filtered.recomputed && filtered.tight;
+  if (!filterPass) throw new Error('filtered view failed: ' + JSON.stringify(filtered));
   await shot('3-filtered.jpg');
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();
