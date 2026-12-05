@@ -56,24 +56,27 @@ const OVERLAP = `(() => {
   var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   var rects = [];
   var node;
+  var id = 0;
   while ((node = walker.nextNode())) {
     if (!node.nodeValue || !node.nodeValue.trim()) continue;
+    id += 1;
     var range = document.createRange();
     range.selectNodeContents(node);
     var list = range.getClientRects();
     for (var i = 0; i < list.length; i++) {
       var r = list[i];
       if (r.width < 1 || r.height < 1) continue;
-      rects.push(r);
+      rects.push({ id: id, r: r, t: node.nodeValue.trim().slice(0, 24) });
     }
   }
-  var bad = 0;
+  var bad = [];
   for (var a = 0; a < rects.length; a++) {
     for (var b = a + 1; b < rects.length; b++) {
-      var A = rects[a], B = rects[b];
+      if (rects[a].id === rects[b].id) continue;
+      var A = rects[a].r, B = rects[b].r;
       var w = Math.min(A.right, B.right) - Math.max(A.left, B.left);
       var h = Math.min(A.bottom, B.bottom) - Math.max(A.top, B.top);
-      if (w > 1 && h > 1) bad += 1;
+      if (w > 1 && h > 1 && bad.length < 6) bad.push(rects[a].t + ' | ' + rects[b].t);
     }
   }
   return bad;
@@ -159,7 +162,7 @@ try {
     const clip = await evalJs(CLIP);
     report('clip-' + name, clip.n === 0, clip.bad.join(' | '));
     const overlap = await evalJs(OVERLAP);
-    report('overlap-' + name, overlap === 0, String(overlap));
+    report('overlap-' + name, overlap.length === 0, overlap.join(' || '));
     if (name === 'board') {
       const geom = await evalJs(GEOM);
       report('first-row', geom.top <= 700, String(geom.top));

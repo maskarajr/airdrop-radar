@@ -198,8 +198,12 @@
     return '';
   }
 
+  function separationText() {
+    return 'Every watchlist slug is ranked. Set aside ' + ledgerCount('CEX') + ' CEX, ' + ledgerCount('Bridge') + ' Bridge, ' + ledgerCount('Liquid staking') + ' Liquid staking, ' + ledgerCount('Wrapper') + ' Wrapper and ' + ledgerCount('Wrapped or versioned') + ' Wrapped or versioned.';
+  }
+
   function separationLine() {
-    return h('p', { class: 'sep', text: 'Every watchlist slug is ranked. Set aside ' + ledgerCount('CEX') + ' CEX, ' + ledgerCount('Bridge') + ' Bridge, ' + ledgerCount('Liquid staking') + ' Liquid staking, ' + ledgerCount('Wrapper') + ' Wrapper and ' + ledgerCount('Wrapped or versioned') + ' Wrapped or versioned.' });
+    return h('p', { class: 'sep', text: separationText() });
   }
 
   function ledgerCount(label) {
@@ -215,16 +219,21 @@
     return n;
   }
 
-  function header() {
+  function header(open) {
     var aside = setAsideCount();
     var ranked = DATA.counts.board;
-    return h('header', { class: 'top' }, [
-      h('h1', { text: ranked + ' of ' + (ranked + aside) + ' no-token protocols ranked, ' + aside + ' set aside. ' + counted() + ' pay >= $25/h at $10k.' }),
+    var kids = [
+      h('div', { class: 'brand' }, [
+        h('p', { class: 'kicker', text: 'Token radar' }),
+        h('h1', { text: ranked + ' of ' + (ranked + aside) + ' no-token protocols ranked, ' + aside + ' set aside. ' + counted() + ' pay >= $25/h at $10k.' }),
+      ]),
       h('div', { class: 'asof' }, [
         h('div', { text: 'Snapshot ' + DATA.as_of }),
         h('span', { class: 'chip', text: 'Set aside ' + aside }),
       ]),
-    ]);
+    ];
+    if (open) kids.push(h('p', { class: 'thesis', text: DATA.thesis }));
+    return h('header', { class: 'top' }, kids);
   }
 
   function tabs() {
@@ -232,7 +241,7 @@
     var tab = detailSlug() ? 'board' : hash === 'evidence' ? 'evidence' : hash === 'comps' ? 'comps' : 'board';
     return h('nav', { class: 'tabs' }, [
       ['board', 'No token yet ' + DATA.counts.board],
-      ['comps', 'Priced comps ' + DATA.comparables.length + ' of ' + DATA.counts.traded],
+      ['comps', 'Priced comps ' + DATA.comparables.length],
       ['evidence', 'Evidence'],
     ].map(function (item) {
       return h('button', {
@@ -258,6 +267,26 @@
       t[verdictOf(econ.net, econ.perHour)] += 1;
     });
     return t;
+  }
+
+  function stats() {
+    var ev = DATA.evidence;
+    var odds = DATA.odds;
+    var items = [
+      ['lead', 'Held-out miss', times(ev.heldout.loo_median), 'vs ' + times(ev.flat.median) + ' flat'],
+      ['', 'Range honesty', Math.round(ev.band_coverage * 100) + '%', 'Left-out tokens inside p25–p75'],
+      ['', 'Odds Brier', odds.brier.toFixed(3), 'vs ' + odds.base_brier.toFixed(3) + ' base'],
+      ['', 'Set aside', String(setAsideCount()), 'Not ranked'],
+      ['', 'Worth farming', String(counted()), 'Net ≥ $25/h at $10k'],
+      ['', 'Watchlist', DATA.counts.watchlist_on_board + '/' + DATA.counts.watchlist, 'Every named slug is ranked'],
+    ];
+    return h('section', { class: 'stats' }, items.map(function (item) {
+      return h('div', { class: 'stat ' + item[0] }, [
+        h('span', { class: 'k', text: item[1] }),
+        h('span', { class: 'n', text: item[2] }),
+        h('span', { class: 's', text: item[3] }),
+      ]);
+    }));
   }
 
   function farmCaption() {
@@ -640,9 +669,10 @@
       }
     });
     var emptyWhy = 'No row matches these filters. Clear a chip or widen the search.';
+    var echo = ({1000:'$1k',10000:'$10k'}[state.deposit]) + ' at ' + ({0.035:'3.5%',0.07:'7%',0.14:'14%'}[state.share]) + ' drop share';
+    var focused = state.sort.key === 'hour' && state.compare.length;
     return h('div', { id: 'main' }, [
-      h('p', { class: 'sep', text: 'Sandbox: deposit and drop share rerun verdicts, net and net/hour. Implied value and rank do not move.' }),
-      h('p', { class: 'sep', text: ({1000:'$1k',10000:'$10k'}[state.deposit]) + ' at ' + ({0.035:'3.5%',0.07:'7%',0.14:'14%'}[state.share]) + ' drop share' }),
+      focused ? null : h('p', { class: 'sep', text: 'Sandbox: deposit and drop share rerun verdicts, net and net/hour. Implied value and rank do not move. ' + echo }),
       controls(rows),
       compareTray(),
       rows.length === 0 ? h('p', { class: 'empty', text: emptyWhy }) : h('table', { class: 'board' }, [
@@ -912,17 +942,23 @@
     else if (hash === 'evidence') page = evidence();
     else if (hash === 'comps') page = comps();
     else {
+      var focused = state.sort.key === 'hour' && state.compare.length;
       var tight = !!(state.q.trim() || state.category || (state.verdict && state.verdict !== 'FARM') || state.watch || state.compare.length || Object.keys(state.open).length || state.sort.key !== 'rank');
       var ev = DATA.evidence;
       var audit = auditCounts();
       var line = h('p', { class: 'evidence-line', text: times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat · Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3) + ' · Watchlist ' + audit.watch + '/' + DATA.watchlist.length + ' · ' + audit.recomputed + '/' + DATA.rows.length + ' recomputed' });
-      var head = [line, separationLine(), integrity()];
-      page = tight
-        ? h('div', null, head.concat([board()]))
-        : h('div', null, head.concat([termTable(true), ledger(true), farmCaption(), board(), farmNext()]));
+      if (focused) {
+        page = h('div', null, [h('p', { class: 'evidence-line', text: line.textContent + ' · ' + separationText() + ' · Ranks 1–' + DATA.rows.length + ' · Values never rise · Steps 4–8, 20–600 characters · Ledger ' + DATA.counts.protocols + '/' + DATA.counts.protocols }), board()]);
+      } else {
+        var head = [stats(), line, separationLine(), integrity()];
+        page = tight
+          ? h('div', null, head.concat([board()]))
+          : h('div', null, head.concat([termTable(true), ledger(true), farmCaption(), farmNext(), board()]));
+      }
     }
     var y = window.scrollY;
-    app.replaceChildren(h('div', { class: 'wrap' }, [header(), tabs(), page]));
+    var focusedTop = !detailSlug() && currentHash() !== 'evidence' && currentHash() !== 'comps' && state.sort.key === 'hour' && state.compare.length;
+    app.replaceChildren(h('div', { class: 'wrap' }, [header(!focusedTop), tabs(), page]));
     window.scrollTo(0, y);
     if (keepId) {
       var el = document.getElementById(keepId);
