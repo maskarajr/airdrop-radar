@@ -234,7 +234,6 @@
         h('h3', { text: 'Range honesty and honest metrics' }),
         h('p', { class: 'metric' }, [h('b', { text: 'Range: ' }), 'LOO ' + Math.round(v.coverage.loo25 * 100) + '% at P25–P75, ' + Math.round(v.coverage.loo10 * 100) + '% at P10–P90; time split ' + Math.round(v.coverage.walk25 * 100) + '% / ' + Math.round(v.coverage.walk10 * 100) + '%.']),
         h('p', { class: 'metric' }, [h('b', { text: 'Brier all rows: ' }), o.brier.all.old.toFixed(3) + ' → ' + o.brier.all.new.toFixed(3) + '. Board-eligible ' + o.brier.board.old.toFixed(3) + ' → ' + o.brier.board.new.toFixed(3) + '.']),
-        h('p', { class: 'metric' }, [h('b', { text: 'Rankable rows: ' }), o.brier.rankable.old.toFixed(3) + ' → ' + o.brier.rankable.new.toFixed(3) + ' — the gain is within noise.']),
         h('p', { class: 'metric' }, [h('b', { text: 'Age extrapolation: ' }), o.extrap.brier_old.toFixed(3) + ' → ' + o.extrap.brier_new.toFixed(3) + ', AUC ' + o.extrap.auc_new.toFixed(2) + '. P is a low estimate for recent listings.']),
       ]),
     ]);
