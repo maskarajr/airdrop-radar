@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyState, boardAssert, filterAssert } from './states.mjs';
+import { applyState, boardAssert, detailAssert, evidenceAssert, filterAssert, waitReady } from './states.mjs';
 
 const outDir = resolve(process.argv[2] || 'out');
 const pageUrl = pathToFileURL(resolve(outDir, 'dashboard/index.html')).href;
@@ -29,7 +29,7 @@ const chrome = spawn(chromeBin, [
 let ws;
 try {
   let version;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 60; i++) {
     try {
       version = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json());
       break;
@@ -68,16 +68,11 @@ try {
 
   await send('Page.enable');
   await send('Runtime.enable');
-  await send('Emulation.setDeviceMetricsOverride', {
-    width: 1440,
-    height: 1440,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1440, deviceScaleFactor: 1, mobile: false });
 
   async function open(url) {
     await send('Page.navigate', { url });
-    await delay(400);
+    await delay(300);
   }
   async function evalJs(expression) {
     const result = await send('Runtime.evaluate', { expression, returnByValue: true });
@@ -87,7 +82,7 @@ try {
   async function shot(name) {
     let quality = 95;
     let bytes = Buffer.alloc(0);
-    for (; quality >= 72; quality -= 3) {
+    for (; quality >= 72; quality -= 1) {
       const image = await send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true });
       bytes = Buffer.from(image.data, 'base64');
       if (bytes.length <= 340_000) break;
@@ -96,37 +91,39 @@ try {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, bytes);
     process.stdout.write(`screenshot: ${file} ${bytes.length} bytes q=${quality}\n`);
-    if (bytes.length > 340_000) throw new Error(`${name} is ${bytes.length} bytes`);
+    if (bytes.length > 340_000 || bytes.length < 300_000) throw new Error(`${name} is ${bytes.length} bytes`);
   }
 
   await open(pageUrl);
   const boot = await evalJs('({rows: !!(window.RADAR && window.RADAR.rows), text: document.body.innerText.slice(0, 80)})');
   if (!boot || !boot.rows) throw new Error(`page has no radar data: ${JSON.stringify(boot)}`);
+  if (!(await waitReady(evalJs, delay))) throw new Error('page never set RADAR_READY');
 
   await applyState('board', evalJs, delay);
   const boardOk = await evalJs(boardAssert);
-  const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.farm && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
-  if (!boardPass) throw new Error('board default view failed: ' + JSON.stringify(boardOk));
+  const boardPass = boardOk && Object.keys(boardOk).every((k) => boardOk[k] === true || typeof boardOk[k] === 'number');
+  if (!boardPass || !boardOk.minRows || !boardOk.refit || !boardOk.seal || !boardOk.account || !boardOk.firstTop || boardOk.firstTop > 820) {
+    throw new Error('board default view failed: ' + JSON.stringify(boardOk));
+  }
   await shot('1-board.jpg');
 
   await applyState('detail', evalJs, delay);
-  const detail = await evalJs(`({
-    name: document.body.innerText.includes("MetalX"),
-    farm: document.body.innerText.includes("FARM"),
-    plan: document.body.innerText.includes("$10,000") || document.body.innerText.includes("$10.0k"),
-    scatter: !!document.querySelector('svg.chart .mark'),
-    axes: document.body.innerText.includes("TVL vs market cap")
-  })`);
-  if (!detail || !detail.name || !detail.farm || !detail.plan || !detail.scatter || !detail.axes) {
+  const detail = await evalJs(detailAssert);
+  if (!detail || !detail.name || !detail.chain || !detail.range || !detail.peers || !detail.grid || !detail.steps || !detail.noOverflow) {
     throw new Error('detail view failed: ' + JSON.stringify(detail));
   }
   await shot('2-detail.jpg');
 
   await applyState('filtered', evalJs, delay);
   const filtered = await evalJs(filterAssert);
-  const filterPass = filtered && filtered.farm && filtered.chain && filtered.arrow && filtered.rows >= 6 && filtered.expanded === 1 && filtered.cmpW > 0 && filtered.cmpW <= 760 && filtered.slack <= 40 && filtered.heldout && filtered.brier && filtered.ranks && filtered.order && filtered.watch && filtered.steps && filtered.ledger && filtered.recomputed && filtered.tight;
-  if (!filterPass) throw new Error('filtered view failed: ' + JSON.stringify(filtered));
+  if (!filtered || !filtered.farm || !filtered.sorted || filtered.rows < 6 || filtered.expanded !== 1 || filtered.compare !== 3 || filtered.cmpW <= 0 || filtered.cmpW > 760 || filtered.slack > 40 || !filtered.noOverflow) {
+    throw new Error('filtered view failed: ' + JSON.stringify(filtered));
+  }
   await shot('3-filtered.jpg');
+
+  await applyState('evidence', evalJs, delay);
+  const ev = await evalJs(evidenceAssert);
+  if (!ev || !ev.reliability || !ev.record || !ev.ece || !ev.caveats || !ev.terms) throw new Error('evidence view failed: ' + JSON.stringify(ev));
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();
   chrome.kill('SIGKILL');
