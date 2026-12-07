@@ -78,13 +78,13 @@ export const DROP_SHARES = [0.035, 0.07, 0.14] as const;
 
 export const METHOD = {
   thesis:
-    'Implied value is what the position is worth if a token launches, times the chance it launches. The launch value is a log-log TVL fit, times one more week of 7-day change net of the snapshot median. The chance uses years with no token, the 7-day growth band, the TVL band and the category.',
+    'Implied value is what the position is worth if a token launches, times the chance it launches. The launch value is a log-log TVL fit, times one more week of 7-day change net of the snapshot median. The chance is a ridge logistic on ln TVL, years with no token, the 7-day change and the share of similar protocols that already record a token.',
   formula:
-    'launch = exp(a + b × (ln TVL − center)) × (1 + clamp((change_7d − median_7d) / 100, −25%, 25%)). implied = round(launch × P). P is shrunk from category × years × 7-day × TVL toward the coarser cells, strength 8.',
+    'launch = exp(a + b × (ln TVL − center)) × (1 + clamp((change_7d − median_7d) / 100, −25%, 25%)). implied = round(launch × P). P is a ridge logistic on standardised ln TVL, age with no token (capped at ten years), 7-day change (clamped), and a leave-one-out peer record; 30 Newton steps, ridge 1.',
   baseline:
     'The flat comparison fixes the elasticity at 1, so market cap moves one-for-one with TVL. Leave-one-out miss of the fitted slope is reported next to that flat miss.',
   odds:
-    'P(token) is fit on this snapshot. A protocol records a token when gecko_id or symbol is set. The held-out half is even and odd slugs. Each added term reports its own Brier and AUC on that half.',
+    'P(token) is fit on eligible protocols only: no CEX, bridge, liquid staking, wrapper, or wrapped, staked, bridged or versioned name. A protocol records a token when gecko_id or symbol is set. The peer record is the share of similar protocols in its category that already record a token, not a launch forecast. A term joins only when it lowers Brier on both the even/odd slug split and a five-fold split keyed by a hash of the slug. Tokens that already trade are kept separate.',
   farm:
     'Modelled drop = implied value × drop share × deposit / (TVL + deposit). Net = drop − gas − fees − a 4% T-bill over the hold. Net per hour divides by the minutes the plan names, not by the days the capital sits. FARM: net above zero and at least $25 an hour. MARGINAL: net above zero. SKIP: net at or below zero.',
   separation:
@@ -197,7 +197,6 @@ export interface BoardRow {
   p_token: number;
   odds_tier: 'HIGH' | 'MED' | 'LOW';
   odds_level: string;
-  odds_cell: number;
   expected_value_usd: number;
   verdict: 'FARM' | 'MARGINAL' | 'SKIP';
   deposit_usd: number;
@@ -264,6 +263,8 @@ export interface RadarData {
   gas_default_usd: number;
   early_size: number;
   live_size: number;
+  /** One precomputed sentence: counts, then the largest set-aside names. */
+  separation_text: string;
   evidence: Evidence;
   odds: OddsScore;
   ledger: LedgerSegment[];
@@ -326,6 +327,13 @@ function isWrappedName(name: string): boolean {
 /** Pre-token rows the radar may add beyond the watchlist. */
 export function isEligibleAddition(p: SnapshotProtocol): boolean {
   if (!isPreToken(p)) return false;
+  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
+  if (isWrappedName(p.name)) return false;
+  return true;
+}
+
+/** Rows the odds fit may learn from: no CEX, bridge, liquid staking or wrapper names. */
+export function isOddsEligible(p: SnapshotProtocol): boolean {
   if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
   if (isWrappedName(p.name)) return false;
   return true;
@@ -480,10 +488,12 @@ export function exitTriggerTvl(tvl: number): number {
   return Math.round(tvl * EXIT_TVL_FRACTION);
 }
 
-export type FarmRole = 'safety' | 'open' | 'follow' | 'hold' | 'weekly' | 'close' | 'log';
+export type FarmRole = 'safety' | 'verify' | 'open' | 'follow' | 'hold' | 'mid' | 'weekly' | 'close' | 'exit' | 'log';
 
 export interface FarmStep {
   role: FarmRole;
+  /** Day offset from the snapshot date, or a range for the hold. */
+  day: string;
   act: string;
   cost: string;
   time: string;
@@ -497,12 +507,14 @@ export function recomputedLabel(have: number, total: number): string {
   return `${have}/${total} recomputed`;
 }
 
-export function whenLabel(role: FarmRole, hold: number): string {
-  if (role === 'safety' || role === 'open') return 'Day 0';
-  if (role === 'follow') return 'If needed';
+export function whenLabel(role: FarmRole, hold: number, day?: string): string {
+  if (day !== undefined) return day;
+  if (role === 'safety' || role === 'verify' || role === 'open') return 'Day 0';
+  if (role === 'follow') return 'Day 1';
   if (role === 'hold') return `Days 0–${hold}`;
+  if (role === 'mid') return `Day ${Math.max(1, Math.round(hold / 2))}`;
   if (role === 'weekly') return `Weekly ×${Math.max(1, Math.round(hold / 7))}`;
-  if (role === 'close') return `Day ${hold}`;
+  if (role === 'close' || role === 'exit') return `Day ${hold}`;
   return 'each move';
 }
 
@@ -622,7 +634,7 @@ function piece(text: string, cost: string, time: string): Piece {
 }
 
 export function renderFarmStep(step: FarmStep): string {
-  let s = `${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
+  let s = `${step.day}: ${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
   if (s.length > 600) s = `${s.slice(0, 597)}...`;
   if (s.length < 20) s = `${s} Recheck the position before leaving it.`;
   return s;
@@ -631,12 +643,6 @@ export function renderFarmStep(step: FarmStep): string {
 function exitClause(tvl: number): string {
   const pct = Math.round((1 - EXIT_TVL_FRACTION) * 100);
   return ` Exit if TVL drops ${pct}% below ${formatCompact(tvl)} (trigger ${formatCompact(exitTriggerTvl(tvl))}).`;
-}
-
-function withExit(steps: readonly FarmStep[], tvl: number): FarmStep[] {
-  const clause = exitClause(tvl);
-  const onto: FarmRole = steps.some((s) => s.role === 'close') ? 'close' : 'hold';
-  return steps.map((s) => (s.role === onto ? { ...s, act: `${s.act}${clause}` } : s));
 }
 
 /** Paid transactions the plan actually commits to, not the optional weekly check. */
@@ -1044,7 +1050,7 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
     '$0',
     `${5 + weeks} minutes across the ${hold}-day log`,
   );
-  const structured = withExit(shapeSteps(play, [safety, actions[0]!, actions[1]!, holdStep, weekly, logStep], ctx), p.tvl_usd);
+  const structured = shapeSteps(play, [safety, actions[0]!, actions[1]!, holdStep, weekly, logStep], ctx);
   const gasLabel = gasTotal < 0.1 ? 'under $0.10 gas' : gasTotal >= 10 || Number.isInteger(gasTotal) ? `~${dollars(gasTotal)} gas` : `~$${gasTotal.toFixed(2)} gas`;
   const beLabel = `${(breakeven * 100).toFixed(1)}% break-even`;
   const plan: FarmPlan = {
@@ -1070,56 +1076,67 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
   return { plan, structured };
 }
 
-function roleOf(role: FarmRole, part: Piece): FarmStep {
-  return { role, act: part.act, cost: part.cost, time: part.time };
+function roleOf(role: FarmRole, part: Piece, day: string): FarmStep {
+  return { role, day, act: part.act, cost: part.cost, time: part.time };
+}
+
+function closeText(play: Playbook, ctx: FarmContext): string {
+  switch (play) {
+    case 'lending':
+      return `On Day ${ctx.hold}, repay the ${ctx.name} borrow on ${ctx.chain} and withdraw the supply. Leave nothing in the protocol.`;
+    case 'perps':
+      return `On Day ${ctx.hold}, close the ${ctx.name} hedge on ${ctx.chain} and withdraw the margin. Leave nothing in the protocol.`;
+    case 'bridge':
+      return `On Day ${ctx.hold}, move the remaining ${ctx.name} balance back over the bridge you used and confirm it lands in this wallet.`;
+    case 'launchpad':
+      return `On Day ${ctx.hold}, withdraw any unfilled ${ctx.name} sale balance on ${ctx.chain} and keep only what the app actually filled.`;
+    default:
+      return `On Day ${ctx.hold}, close the ${ctx.name} position on ${ctx.chain} and withdraw the remaining balance. Leave nothing in the protocol.`;
+  }
 }
 
 function shapeSteps(play: Playbook, steps: readonly Piece[], ctx: FarmContext): FarmStep[] {
-  const safety = roleOf('safety', steps[0]!);
-  const open = roleOf('open', steps[1]!);
-  const follow = roleOf('follow', steps[2]!);
-  const hold = roleOf('hold', steps[3]!);
-  const weekly = roleOf('weekly', steps[4]!);
-  const log = roleOf('log', steps[5]!);
-  const closeMin = Math.max(8, Math.round(ctx.setupMin * 0.5));
-  const close = (text: string): FarmStep => roleOf('close', piece(text, ctx.gasText, `${closeMin} minutes`));
-  switch (play) {
-    case 'lending':
-      return [
-        safety,
-        open,
-        follow,
-        hold,
-        weekly,
-        close(`On the last day, repay the ${ctx.name} borrow on ${ctx.chain} and withdraw the supply. Leave nothing in the protocol.`),
-        log,
-      ];
-    case 'perps':
-      return [
-        safety,
-        open,
-        follow,
-        hold,
-        weekly,
-        close(`On the last day, close the ${ctx.name} hedge on ${ctx.chain} and withdraw the margin. Leave nothing in the protocol.`),
-        log,
-      ];
-    case 'dex':
-    case 'bridge':
-    case 'rwa':
-      return [safety, open, follow, hold, weekly, log];
-    case 'launchpad':
-    case 'other':
-      return [safety, open, hold, log];
-    case 'yield':
-    case 'staking':
-    case 'basis':
-    case 'prediction':
-    case 'insurance':
-      return [safety, open, follow, hold, log];
-    default:
-      return assertNever(play);
-  }
+  const [safetyPart, openPart, followPart, holdPart, weeklyPart, logPart] = steps;
+  const mid = Math.max(1, Math.round(ctx.hold / 2));
+  const safety = roleOf('safety', safetyPart!, 'Day 0');
+  const verify = roleOf(
+    'verify',
+    piece(
+      `Open ${ctx.name} from the protocol's own domain on ${ctx.chain} and check the contract address against the page it publishes. Do not approve a token or sign a message from a link in a reply.`,
+      '$0',
+      '5 minutes',
+    ),
+    'Day 0',
+  );
+  const open = roleOf('open', openPart!, 'Day 0');
+  const follow = roleOf('follow', followPart!, 'Day 1');
+  const hold = roleOf('hold', holdPart!, `Days 0–${ctx.hold}`);
+  const midStep = roleOf(
+    'mid',
+    piece(
+      `Halfway through the ${ctx.hold}-day hold, re-read the ${ctx.name} position on ${ctx.chain}: balance, fees and the health of the pool. Change nothing unless a number the app shows has moved against you.`,
+      '$0',
+      `${Math.max(5, Math.round(ctx.reviewMin / 2))} minutes`,
+    ),
+    `Day ${mid}`,
+  );
+  const weekly = roleOf('weekly', weeklyPart!, `Days 7–${ctx.hold}, weekly`);
+  const close = roleOf(
+    'close',
+    piece(closeText(play, ctx), ctx.gasText, `${Math.max(8, Math.round(ctx.setupMin * 0.5))} minutes`),
+    `Day ${ctx.hold}`,
+  );
+  const exit = roleOf(
+    'exit',
+    piece(
+      `Exit rule: ${exitClause(ctx.tvl).trim()} Check the trigger once a day and on the close date, and leave early if it prints.`,
+      '$0 to check, the close transaction costs the gas already named',
+      '2 minutes a check',
+    ),
+    `Day ${ctx.hold}`,
+  );
+  const log = roleOf('log', logPart!, `Day ${ctx.hold}`);
+  return [safety, verify, open, follow, hold, midStep, weekly, close, exit, log];
 }
 
 function clipRatios(sorted: readonly number[]): number[] {
@@ -1327,7 +1344,7 @@ function mix32(n: number): number {
 }
 
 export function buildBoard(snapshot: Snapshot): BoardRow[] {
-  const held = buildHeldout(snapshot.protocols, snapshot.as_of, { playbookOf, ageDays, isComparable, isPreToken });
+  const held = buildHeldout(snapshot.protocols, snapshot.as_of, { playbookOf, ageDays, isComparable, isPreToken, isOddsEligible });
   return scoreBoard(snapshot, held);
 }
 
@@ -1469,7 +1486,6 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
     p_token: s.odds.p,
     odds_tier: s.odds.tier,
     odds_level: s.odds.level,
-    odds_cell: s.odds.cell,
     expected_value_usd: s.implied,
     verdict: s.verdict,
     deposit_usd: s.farm.deposit_usd,
@@ -1526,19 +1542,30 @@ export function sizedPlans(snapshot: Snapshot, board: readonly BoardRow[]): Rada
 }
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const held = buildHeldout(snapshot.protocols, snapshot.as_of, { playbookOf, ageDays, isComparable, isPreToken });
+  const held = buildHeldout(snapshot.protocols, snapshot.as_of, { playbookOf, ageDays, isComparable, isPreToken, isOddsEligible });
   const board = scoreBoard(snapshot, held);
   const comparables = comparableRows(snapshot);
   const preToken = snapshot.protocols.filter(isPreToken).length;
   const onBoard = new Set(board.map((row) => row.slug));
   const watchOnBoard = snapshot.watchlist.filter((slug) => onBoard.has(slug)).length;
   const early = board.filter((row) => !row.watchlist).length;
+  const giants = snapshot.protocols
+    .filter((p) => !onBoard.has(p.slug))
+    .slice()
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || bySlug(a.slug, b.slug))
+    .slice(0, 5)
+    .map((p) => ({ slug: p.slug, name: p.name, tvl_usd: p.tvl_usd }));
   const global = buildGlobalMultiple(snapshot.protocols);
   const ledger = buildLedger(snapshot, onBoard);
   const ledgerSum = ledger.reduce((sum, seg) => sum + seg.count, 0);
   if (ledgerSum !== snapshot.protocols.length) {
     throw new Error(`token radar: ledger sums to ${ledgerSum}, snapshot has ${snapshot.protocols.length}`);
   }
+  const count = (label: string): number => ledger.find((seg) => seg.label === label)?.count ?? 0;
+  const named = giants.map((g) => `${g.name} (${formatCompact(g.tvl_usd)} TVL)`).join(', ');
+  const separation_text =
+    `Every watchlist slug is ranked. Set aside ${count('CEX')} CEX, ${count('Bridge')} Bridge, ${count('Liquid staking')} Liquid staking, ${count('Wrapper')} Wrapper and ${count('Wrapped or versioned')} Wrapped or versioned.` +
+    (named.length > 0 ? ` Largest set aside: ${named}.` : '');
   const median7 = medianChange(snapshot.protocols.map((row) => row.change_7d));
   const verdicts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
   for (const row of board) {
@@ -1575,6 +1602,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     gas_default_usd: GAS_DEFAULT_CENTS / 100,
     early_size: early,
     live_size: comparables.length,
+    separation_text,
     evidence: held.evidence,
     odds: held.odds,
     ledger,
@@ -1613,7 +1641,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (!Number.isSafeInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > 1e14) {
       return `${row.slug} implied value ${row.implied_value_usd}`;
     }
-    if (row.farm_steps.length < 3 || row.farm_steps.length > 12) return `${row.slug} has ${row.farm_steps.length} farm steps`;
+    if (row.farm_steps.length < 8 || row.farm_steps.length > 10) return `${row.slug} has ${row.farm_steps.length} farm steps`;
     for (const text of row.farm_steps) {
       const trimmed = text.trim();
       if (trimmed.length < 20 || trimmed.length > 600) return `${row.slug} farm step length ${trimmed.length}`;

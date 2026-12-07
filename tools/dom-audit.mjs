@@ -244,14 +244,18 @@ try {
     const recorded = await evalJs(`(() => {
       var DATA = window.RADAR;
       var row = DATA.rows.filter(function (r) { return r.slug === 'metalx-swap'; })[0];
-      var CELLS = {};
-      DATA.evidence.odds_cells.forEach(function (cell) { CELLS[cell.key] = cell; });
-      function yearBand(age) { if (age === null || age === undefined) return 'unknown'; if (age < 365) return 'under-1y'; if (age < 730) return '1y'; if (age < 1095) return '2y'; return '3y-plus'; }
-      function growthBand(change) { if (change === null || change === undefined || !isFinite(change)) return 'missing'; if (change <= -10) return 'down'; if (change < 10) return 'flat'; return 'up'; }
-      function tvlBand(tvl) { if (tvl < 100000000) return '50-100m'; if (tvl < 250000000) return '100-250m'; if (tvl < 1000000000) return '250m-1b'; return 'over-1b'; }
+      var m = DATA.evidence.odds_model;
+      function oddsOf(age, change, tvl, category) {
+        var missing = change === null || change === undefined || !isFinite(change);
+        var days = age === null || age === undefined ? m.median_age_days : Math.min(age, 3650);
+        var growth = missing ? 0 : Math.max(m.growth_floor, Math.min(m.growth_cap, change));
+        var peer = Object.prototype.hasOwnProperty.call(m.category_rate, category) ? m.category_rate[category] : m.base_rate;
+        var x = { ln_tvl: Math.log(tvl), age_years: days / 365, age_unknown: age === null || age === undefined ? 1 : 0, change_7d: growth / 30, change_missing: missing ? 1 : 0, peer_rate: peer };
+        var s = m.beta[0];
+        for (var i = 0; i < m.features.length; i += 1) s += m.beta[i + 1] * ((x[m.features[i]] - m.mean[i]) / m.scale[i]);
+        return Math.round((1 / (1 + Math.exp(-s))) * 1e6) / 1e6;
+      }
       function carryOf(change, median) { if (change === null || change === undefined || !isFinite(change)) return 1; var excess = (change - median) / 100; if (excess > 0.25) excess = 0.25; if (excess < -0.25) excess = -0.25; return 1 + excess; }
-      function cellRate(key, parent) { var cell = CELLS[key]; var k = cell ? cell.k : 0; var n = cell ? cell.n : 0; return (k + 8 * parent) / (n + 8); }
-      function oddsOf(age, change, tvl, category) { var y = yearBand(age); var g = growthBand(change); var t = tvlBand(tvl); var base = DATA.evidence.odds_base; var p = cellRate('c:' + category + '|' + y + '|' + g + '|' + t, cellRate('ygt:' + y + '|' + g + '|' + t, cellRate('yg:' + y + '|' + g, cellRate('y:' + y, base)))); return Math.round(p * 1e6) / 1e6; }
       function impliedValue(tvl, change7d, ageDays, category) { var e = DATA.evidence; var log = e.beta[0] + e.beta[1] * (Math.log(tvl) - e.center_log_tvl); var n = Math.round(Math.exp(log) * carryOf(change7d, DATA.median_change_7d) * oddsOf(ageDays, change7d, tvl, category)); if (!isFinite(n) || n < 1) return 1; if (n > 1e14) return 1e14; return n; }
       function money(n) { var sign = n < 0 ? '−' : ''; var v = Math.abs(n); var body; if (v >= 1e9) body = (v / 1e9).toFixed(2) + 'B'; else if (v >= 1e6) body = (v / 1e6).toFixed(2) + 'M'; else if (v >= 1e3) body = (v / 1e3).toFixed(v >= 1e4 ? 1 : 2) + 'k'; else if (v >= 100) body = String(Math.round(v)); else body = v.toFixed(2); return sign + '$' + body; }
       var again = impliedValue(row.tvl_usd, row.change_7d, row.age_days, row.category);

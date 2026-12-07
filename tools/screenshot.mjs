@@ -105,7 +105,7 @@ try {
 
   await applyState('board', evalJs, delay);
   const boardOk = await evalJs(boardAssert);
-  const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.farm && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
+  const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.all && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
   if (!boardPass) throw new Error('board default view failed: ' + JSON.stringify(boardOk));
   await shot('1-board.jpg');
 

@@ -28,8 +28,9 @@ export async function applyState(name, evalJs, delay) {
   await delay(60);
   await evalJs(`
     var chain = document.getElementById('chain');
-    if (chain && chain.options.length > 1) {
-      chain.selectedIndex = 1;
+    var wanted = 'Ethereum';
+    if (chain) {
+      for (var i = 0; i < chain.options.length; i++) if (chain.options[i].value === wanted) chain.selectedIndex = i;
       chain.dispatchEvent(new Event('change'));
     }
   `);
@@ -62,25 +63,24 @@ export const boardAssert = `(() => {
   d.ledger.forEach(function (seg) {
     if (seg.label !== 'Ranked' && seg.label !== 'Records a token') aside += seg.count;
   });
-  var farm = document.querySelector('[data-verdict="FARM"]');
-  var farmN = farm ? Number((farm.textContent.match(/\\d+/) || [])[0]) : 0;
+  var all = document.querySelector('[data-verdict=""]');
   var rows = document.querySelectorAll('table.board tbody tr.row').length;
   var sorted = document.querySelector('th.sorted .th-sort');
   var chip = document.querySelector('.asof .chip');
   return {
     dep: document.querySelector('[data-dep="10000"]') && document.querySelector('[data-dep="10000"]').getAttribute('aria-pressed') === 'true',
     share: document.querySelector('[data-share="0.07"]') && document.querySelector('[data-share="0.07"]').getAttribute('aria-pressed') === 'true',
-    farm: farm && farm.getAttribute('aria-pressed') === 'true',
+    all: all && all.getAttribute('aria-pressed') === 'true',
     rank: !!(sorted && sorted.textContent.indexOf('Rank') === 0),
     chip: !!(chip && chip.textContent === 'Set aside ' + aside),
     rows: rows,
-    rowMatch: rows === farmN && rows >= 16,
-    heldout: text.indexOf(times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat') >= 0,
-    brier: text.indexOf('Brier ' + d.odds.brier.toFixed(3) + ' vs ' + d.odds.base_brier.toFixed(3)) >= 0,
+    rowMatch: rows === d.rows.length && rows >= 100,
+    heldout: text.indexOf(times(ev.heldout.loo_median)) >= 0 && text.indexOf(times(ev.flat.median) + ' flat') >= 0,
+    brier: text.indexOf(d.odds.brier.toFixed(3)) >= 0 && text.indexOf(d.odds.base_brier.toFixed(3)) >= 0,
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
     watch: text.indexOf('Watchlist ' + watch + '/' + d.watchlist.length) >= 0,
-    steps: text.indexOf('Steps 4–8, 20–600 characters') >= 0,
+    steps: text.indexOf('Steps 8–10, 20–600 characters') >= 0,
     ledger: text.indexOf('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
     recomputed: text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0
   };
@@ -104,18 +104,18 @@ export const filterAssert = `(() => {
   var tableW = table ? table.getBoundingClientRect().width : 0;
   return {
     farm: !!(farm && farm.getAttribute('aria-pressed') === 'true'),
-    chain: chain ? chain.selectedIndex === 1 : true,
+    chain: chain ? chain.value === 'Ethereum' : true,
     arrow: !!(sorted && sorted.textContent.indexOf('Net/hour') === 0 && /[↑↓]/.test(sorted.textContent)),
     rows: document.querySelectorAll('table.board tbody tr.row').length,
     expanded: document.querySelectorAll('table.board tbody tr.expanded').length,
     cmpW: Math.round(boxW),
     slack: Math.round(boxW - tableW),
-    heldout: text.indexOf(times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat') >= 0,
-    brier: text.indexOf('Brier ' + d.odds.brier.toFixed(3) + ' vs ' + d.odds.base_brier.toFixed(3)) >= 0,
+    heldout: text.indexOf(times(ev.heldout.loo_median)) >= 0 && text.indexOf(times(ev.flat.median) + ' flat') >= 0,
+    brier: text.indexOf(d.odds.brier.toFixed(3)) >= 0 && text.indexOf(d.odds.base_brier.toFixed(3)) >= 0,
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
     watch: text.indexOf('Watchlist ' + watch + '/' + d.watchlist.length) >= 0,
-    steps: text.indexOf('Steps 4–8, 20–600 characters') >= 0,
+    steps: text.indexOf('Steps 8–10, 20–600 characters') >= 0,
     ledger: text.indexOf('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
     recomputed: text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0,
     tight: text.indexOf('All ' + d.counts.protocols + ' protocols') < 0

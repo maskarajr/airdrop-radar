@@ -47,22 +47,31 @@ test('lending borrow at $10k is 15% of capital and matches the rendered step', (
   }
 });
 
-test('hold role and 30% exit sit on close or hold, never the log', () => {
+test('every plan has ten dated steps and a separate exit rule', () => {
   const age = 400;
   const lending = buildFarmSteps(protocol('Lending', 'Test Lend'), age, 10_000);
   const hold = lending.find((s) => s.role === 'hold');
+  const exit = lending.find((s) => s.role === 'exit');
   const close = lending.find((s) => s.role === 'close');
   const log = lending.find((s) => s.role === 'log');
-  assert.ok(hold && close && log);
-  assert.equal(hold.role, 'hold');
-  assert.equal(whenLabel(hold.role, 30), 'Days 0–30');
-  assert.match(close.act, /drops 30%/);
-  assert.equal(hold.act.includes('drops 30%'), false);
+  assert.equal(lending.length, 10);
+  assert.ok(hold && exit && close && log);
+  assert.equal(whenLabel(hold.role, 30, hold.day), 'Days 0–30');
+  assert.match(exit.act, /drops 30%/);
+  assert.equal(close.act.includes('drops 30%'), false);
   assert.equal(log.act.includes('drops 30%'), false);
+  for (const step of lending) {
+    assert.match(step.day, /^Days? /);
+    const line = renderFarmStep(step);
+    assert.ok(line.startsWith(step.day + ':'));
+    assert.ok(line.includes(`Cost: ${step.cost}`));
+    assert.ok(line.includes(`Time: ${step.time}`));
+  }
 
   const dex = buildFarmSteps(protocol('Dexs', 'Test Dex'), age, 10_000);
-  assert.equal(dex.some((s) => s.role === 'close'), false);
-  assert.match(dex.find((s) => s.role === 'hold')!.act, /drops 30%/);
+  assert.equal(dex.length, 10);
+  assert.ok(dex.find((s) => s.role === 'close'));
+  assert.match(dex.find((s) => s.role === 'exit')!.act, /drops 30%/);
   assert.equal(dex.find((s) => s.role === 'log')!.act.includes('drops 30%'), false);
 });
 
