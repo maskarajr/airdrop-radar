@@ -4,7 +4,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { applyState, boardAssert, filterAssert } from './states.mjs';
@@ -84,19 +84,21 @@ try {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'page script failed');
     return result.result?.value;
   }
+  const shots = [];
   async function shot(name) {
-    let quality = 95;
-    let bytes = Buffer.alloc(0);
-    for (; quality >= 72; quality -= 3) {
+    const min = 300_000, max = 340_000, target = (min + max) / 2;
+    let low = 1, high = 100, best;
+    while (low <= high) {
+      const quality = Math.floor((low + high) / 2);
       const image = await send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true });
-      bytes = Buffer.from(image.data, 'base64');
-      if (bytes.length <= 340_000) break;
+      const bytes = Buffer.from(image.data, 'base64');
+      if (!best || Math.abs(bytes.length - target) < Math.abs(best.bytes.length - target)) best = { name, bytes, quality };
+      if (bytes.length === target) break;
+      if (bytes.length < target) low = quality + 1;
+      else high = quality - 1;
     }
-    const file = resolve(shotDir, name);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, bytes);
-    process.stdout.write(`screenshot: ${file} ${bytes.length} bytes q=${quality}\n`);
-    if (bytes.length > 340_000) throw new Error(`${name} is ${bytes.length} bytes`);
+    if (best.bytes.length < min || best.bytes.length > max) throw new Error(`${name}: nearest JPEG was ${best.bytes.length} bytes`);
+    shots.push(best);
   }
 
   await open(pageUrl);
@@ -127,6 +129,12 @@ try {
   const filterPass = filtered && filtered.farm && filtered.chain && filtered.arrow && filtered.rows >= 6 && filtered.expanded === 1 && filtered.cmpW > 0 && filtered.cmpW <= 760 && filtered.slack <= 40 && filtered.heldout && filtered.brier && filtered.ranks && filtered.order && filtered.watch && filtered.steps && filtered.ledger && filtered.recomputed && filtered.tight;
   if (!filterPass) throw new Error('filtered view failed: ' + JSON.stringify(filtered));
   await shot('3-filtered.jpg');
+  mkdirSync(shotDir, { recursive: true });
+  for (const { name, bytes, quality } of shots) {
+    const file = resolve(shotDir, name);
+    writeFileSync(file, bytes);
+    process.stdout.write(`screenshot: ${file} ${bytes.length} bytes q=${quality}\n`);
+  }
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();
   chrome.kill('SIGKILL');

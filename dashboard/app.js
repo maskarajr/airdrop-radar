@@ -1,8 +1,16 @@
 (function () {
   var DATA = window.RADAR;
   var app = document.getElementById('app');
-  var DEFAULT_DEP = DATA.default_deposit_usd || 10000;
-  var DEFAULT_SHARE = 0.07;
+  var rules = DATA.settings;
+  var DEFAULT_DEP = DATA.default_deposit_usd;
+  var DEFAULT_SHARE = rules.default_share;
+  var hourlyBar = '$' + rules.farm_per_hour + '/h';
+  var week = rules.growth_days + 'D';
+  var range = rules.rank_range;
+  var bandLabel = 'p' + range.quantiles.low * 100 + '–p' + range.quantiles.high * 100;
+  var rankMethod = bandLabel + ' of ' + range.draws + ' residual-resample draws, odds held fixed; widened if needed to include the point rank';
+  function depositLabel(n) { return '$' + n / 1000 + 'k'; }
+  function shareLabel(n) { return Number((n * 100).toFixed(2)) + '%'; }
   function fresh() {
     return { q: '', category: '', chain: '', band: '', minIv: '', verdict: '', deposit: String(DEFAULT_DEP), share: DEFAULT_SHARE, open: {}, watch: false, sort: { key: 'rank', dir: 1 }, compare: [] };
   }
@@ -59,87 +67,31 @@
     return node;
   }
 
-  function ageMove(age) {
-    if (age === null || age === undefined) return { label: 'Age band unchanged', age: age };
-    if (yearBand(age) === '3y-plus') {
-      var back = age - 365;
-      if (yearBand(back) === '3y-plus') return { label: 'Age band unchanged', age: age };
-      return { label: '−1 year', age: back };
-    }
-    var ahead = age + 182;
-    if (yearBand(ahead) === yearBand(age)) return { label: 'Age band unchanged', age: age };
-    return { label: '+6 months with no token', age: ahead };
-  }
-
-  function tvlMove(tvl, up) {
-    var next = up ? tvl * 2 : tvl / 2;
-    var name = up ? 'TVL ×2' : 'TVL ÷2';
-    return { label: name, tvl: next };
-  }
-
-  function yearBand(age) {
-    if (age === null || age === undefined) return 'unknown';
-    if (age < 365) return 'under-1y';
-    if (age < 730) return '1y';
-    if (age < 1095) return '2y';
-    return '3y-plus';
-  }
-
-  function growthBand(change) {
-    if (change === null || change === undefined || !isFinite(change)) return 'missing';
-    if (change <= -10) return 'down';
-    if (change < 10) return 'flat';
-    return 'up';
-  }
-
-  function tvlBand(tvl) {
-    if (tvl < 100000000) return '50-100m';
-    if (tvl < 250000000) return '100-250m';
-    if (tvl < 1000000000) return '250m-1b';
-    return 'over-1b';
-  }
-
-  function bandOf(tvl) {
-    if (tvl < 100000000) return 'under-100m';
-    if (tvl < 250000000) return '100-250m';
-    if (tvl < 1000000000) return '250m-1b';
-    return 'over-1b';
-  }
-
   function carryOf(change, median) {
     if (change === null || change === undefined || !isFinite(change)) return 1;
     var excess = (change - median) / 100;
-    if (excess > 0.25) excess = 0.25;
-    if (excess < -0.25) excess = -0.25;
-    return 1 + excess;
+    return 1 + Math.max(-rules.carry_cap, Math.min(rules.carry_cap, excess));
   }
 
-  function oddsOf(age, change, tvl, category) {
+  function oddsOf(row, age, change, tvl) {
     var m = DATA.evidence.odds_model;
+    var category = row.category;
+    var peer = Object.hasOwn(m.category_rate, category) ? m.category_rate[category] : m.base_rate;
+    if (!row.odds_in_fit) return Math.round(peer * 1e6) / 1e6;
     if (m.kind === 'hierarchy') {
-      var cells = {};
-      m.cells.forEach(function (cell) { cells[cell.key] = cell; });
-      function cellRate(key, parent) {
-        var cell = cells[key];
-        var k = cell ? cell.k : 0;
-        var n = cell ? cell.n : 0;
-        return (k + (m.strength || 8) * parent) / (n + (m.strength || 8));
-      }
-      var y = yearBand(age);
-      var gb = growthBand(change);
-      var t = tvlBand(tvl);
-      var p = cellRate('c:' + category + '|' + y + '|' + gb + '|' + t, cellRate('ygt:' + y + '|' + gb + '|' + t, cellRate('yg:' + y + '|' + gb, cellRate('y:' + y, m.base_rate))));
+      var fit = m.hierarchy;
+      var y = age === null ? 'unknown' : fit.bands.findLast(band => age >= band.min).label;
+      var p = fit.rates[y + '|' + category] ?? fit.rates[y] ?? fit.base;
       return Math.round(p * 1e6) / 1e6;
     }
     var missing = change === null || change === undefined || !isFinite(change);
-    var days = age === null || age === undefined ? m.median_age_days : Math.min(age, 3650);
+    var days = age === null || age === undefined ? m.median_age_days : Math.min(age, m.age_cap_days);
     var growth = missing ? 0 : Math.max(m.growth_floor, Math.min(m.growth_cap, change));
-    var peer = Object.prototype.hasOwnProperty.call(m.category_rate, category) ? m.category_rate[category] : m.base_rate;
     var x = {
       ln_tvl: Math.log(tvl),
-      age_years: days / 365,
+      age_years: days / rules.days_per_year,
       age_unknown: age === null || age === undefined ? 1 : 0,
-      change_7d: growth / 30,
+      change_7d: growth / m.growth_unit,
       change_missing: missing ? 1 : 0,
       peer_rate: peer,
     };
@@ -149,23 +101,21 @@
     return Math.round(p2 * 1e6) / 1e6;
   }
 
-  function impliedValue(tvl, change7d, ageDays, category) {
+  function impliedValue(row, tvl = row.tvl_usd, change7d = row.change_7d, ageDays = row.age_days) {
     var e = DATA.evidence;
     var log = e.beta[0] + e.beta[1] * (Math.log(tvl) - e.center_log_tvl);
-    var n = Math.round(Math.exp(log) * carryOf(change7d, DATA.median_change_7d) * oddsOf(ageDays, change7d, tvl, category));
+    var n = Math.round(Math.exp(log) * carryOf(change7d, DATA.median_change_7d) * oddsOf(row, ageDays, change7d, tvl));
     if (!isFinite(n) || n < 1) return 1;
-    if (n > 1e14) return 1e14;
+    if (n > rules.max_value_usd) return rules.max_value_usd;
     return n;
   }
 
-  function depositOf() {
-    return Number(state.deposit);
-  }
+  function depositOf() { return Number(state.deposit); }
 
   function economicsAt(row, deposit, share) {
     var drop = row.implied_value_usd * share * deposit / (row.tvl_usd + deposit);
     var fee = deposit * row.fee_rate;
-    var charge = deposit * 0.04 * row.hold_days / 365;
+    var charge = deposit * rules.capital_apr * row.hold_days / rules.days_per_year;
     var net = drop - row.gas_total_usd - fee - charge;
     var perHour = row.work_minutes > 0 ? net / (row.work_minutes / 60) : 0;
     return {
@@ -181,12 +131,8 @@
     return economicsAt(row, deposit, state.share);
   }
 
-  function defaultEcon(row) {
-    return economicsAt(row, DEFAULT_DEP, DEFAULT_SHARE);
-  }
-
   function verdictOf(net, perHour) {
-    if (net > 0 && perHour >= 25) return 'FARM';
+    if (net > 0 && perHour >= rules.farm_per_hour) return 'FARM';
     if (net > 0) return 'MARGINAL';
     return 'SKIP';
   }
@@ -201,7 +147,7 @@
 
   function ageText(days) {
     if (days === null || days === undefined) return '—';
-    if (days >= 365) return (days / 365).toFixed(1) + 'y';
+    if (days >= rules.days_per_year) return (days / rules.days_per_year).toFixed(1) + 'y';
     return days + 'd';
   }
 
@@ -213,27 +159,9 @@
 
   function currentHash() { return decodeURIComponent(location.hash.replace(/^#/, '')); }
 
-  function detailSlug() {
-    var hash = currentHash();
-    if (!hash || hash === 'evidence' || hash === 'board' || hash === 'comps') return '';
-    for (var i = 0; i < DATA.rows.length; i += 1) if (DATA.rows[i].slug === hash) return hash;
-    return '';
-  }
-
-  function separationText() {
-    return DATA.separation_text;
-  }
-
-  function separationLine() {
-    return h('p', { class: 'sep', text: separationText() });
-  }
-
+  var bySlug = new Map(DATA.rows.map(function (row) { return [row.slug, row]; }));
   function setAsideCount() {
-    var n = 0;
-    DATA.ledger.forEach(function (seg) {
-      if (seg.label !== 'Ranked' && seg.label !== 'Records a token') n += seg.count;
-    });
-    return n;
+    return DATA.counts.pre_token - DATA.counts.board;
   }
 
   function header(open) {
@@ -242,7 +170,7 @@
     var kids = [
       h('div', { class: 'brand' }, [
         h('p', { class: 'kicker', text: 'Token radar' }),
-        h('h1', { text: ranked + ' of ' + (ranked + aside) + ' no-token protocols ranked, ' + aside + ' set aside. ' + counted() + ' pay >= $25/h at $10k.' }),
+        h('h1', { text: ranked + ' of ' + DATA.counts.pre_token + ' protocols that record no token ranked. ' + DATA.view_verdicts.FARM + ' clear ' + hourlyBar + ' in the ' + depositLabel(DEFAULT_DEP) + ' / ' + shareLabel(DEFAULT_SHARE) + ' model.' }),
       ]),
       h('div', { class: 'asof' }, [
         h('div', { text: 'Snapshot ' + DATA.as_of }),
@@ -255,9 +183,9 @@
 
   function tabs() {
     var hash = currentHash();
-    var tab = detailSlug() ? 'board' : hash === 'evidence' ? 'evidence' : hash === 'comps' ? 'comps' : 'board';
+    var tab = hash === 'comps' || hash === 'evidence' ? hash : 'board';
     return h('nav', { class: 'tabs' }, [
-      ['board', 'No token yet ' + DATA.counts.board],
+      ['board', 'Records no token ' + DATA.counts.board],
       ['comps', 'Priced comps ' + DATA.comparables.length],
       ['evidence', 'Evidence'],
     ].map(function (item) {
@@ -266,15 +194,6 @@
         onclick: function () { go(item[0] === 'board' ? '' : item[0]); },
       });
     }));
-  }
-
-  function counted() {
-    var farm = 0;
-    DATA.rows.forEach(function (row) {
-      var econ = defaultEcon(row);
-      if (verdictOf(econ.net, econ.perHour) === 'FARM') farm += 1;
-    });
-    return farm;
   }
 
   function liveTally(rows) {
@@ -286,31 +205,10 @@
     return t;
   }
 
-  function stats() {
-    var ev = DATA.evidence;
-    var odds = DATA.odds;
-    var audit = auditCounts();
-    var items = [
-      ['lead', 'Held-out miss', times(ev.heldout.loo_median), 'vs ' + times(ev.flat.median) + ' flat'],
-      ['', 'Range honesty', Math.round(ev.band_coverage * 100) + '%', 'Left-out tokens inside p25–p75'],
-      ['', 'Odds Brier, even/odd', odds.brier.toFixed(3), 'vs ' + odds.base_brier.toFixed(3) + ' base'],
-      ['', 'Odds Brier, five-fold', odds.fold_brier.toFixed(3), 'vs ' + odds.base_fold_brier.toFixed(3) + ' base'],
-      ['', 'Set aside', String(setAsideCount()), 'Not ranked'],
-      ['', 'Worth farming', String(counted()), 'Net ≥ $25/h at $10k'],
-      ['', 'Watchlist', DATA.counts.watchlist_on_board + '/' + DATA.counts.watchlist, 'Every named slug is ranked'],
-      ['', 'Recomputed', audit.recomputed + '/' + DATA.rows.length, 'Page matches the model'],
-    ];
-    return h('section', { class: 'stats' }, items.map(function (item) {
-      return h('div', { class: 'stat ' + item[0] }, [
-        h('span', { class: 'k', text: item[1] }),
-        h('span', { class: 'n', text: item[2] }),
-        h('span', { class: 's', text: item[3] }),
-      ]);
-    }));
-  }
-
   function farmCaption() {
-    return h('p', { class: 'farmcap', text: 'Ranked by implied value: ' + counted() + ' of ' + DATA.rows.length + ' rows pay >= $25/h at $10k. Use FARM, MARGINAL and SKIP to filter, or sort by Net/hour.' });
+    var top = DATA.rows[0];
+    var tally = DATA.view_verdicts;
+    return h('p', { class: 'farmcap', text: '#' + top.rank + ' ' + top.name + ' · ' + money(top.implied_value_usd) + ' implied. Default ' + depositLabel(DEFAULT_DEP) + ' / ' + shareLabel(DEFAULT_SHARE) + ': ' + tally.FARM + ' FARM · ' + tally.MARGINAL + ' MARGINAL · ' + tally.SKIP + ' SKIP. Rank ranges: ' + rankMethod + '.' });
   }
 
   function formulaLine() {
@@ -319,59 +217,61 @@
     var b = e.beta[1].toFixed(3);
     var c = e.center_log_tvl.toFixed(3);
     var m = DATA.median_change_7d.toFixed(2);
-    return h('p', { class: 'formula', text: 'launch = exp(' + a + ' + ' + b + '×(ln TVL − ' + c + ')) × (1 + clamp((7d − ' + m + ')/100, −25%, 25%)). implied = round(launch × P). P is a ridge logistic on ln TVL, age with no token, 7-day change and the peer record.' });
+    return h('p', { class: 'formula', text: 'If it launches = exp(' + a + ' + ' + b + ' × (ln TVL − ' + c + ')) × weekly carry. Carry adds the change above ' + m + '%, capped at ±' + shareLabel(rules.carry_cap) + '. Implied = round(launch × P).' });
   }
 
   function ledger(compact) {
     var segs = DATA.ledger;
     var total = 0;
     segs.forEach(function (seg) { total += seg.count; });
-    if (compact) return h('p', { class: 'oneline', text: segs.map(function (seg) { return seg.label + ' ' + seg.count; }).join(' · ') });
+    if (compact) return h('p', { class: 'oneline accounting', text: segs.map(seg => seg.count + ' ' + seg.label).join(' + ') + ' = ' + total + ' protocols' });
     var greys = ['#555555', '#707070', '#8a8a8a', '#3a3a3a', '#464646', '#626262'];
     var x = 0;
     var rects = segs.map(function (seg, i) {
       var w = (seg.count / total) * 1000;
-      var fill = seg.label === 'Ranked' ? '#e0a15c' : greys[(i + greys.length - 1) % greys.length];
-      var rect = se('rect', { x: x.toFixed(2), y: '0', width: Math.max(w, 0.4).toFixed(2), height: '14', fill: fill });
+      var fill = color(seg, i);
+      var rect = se('rect', { x: x.toFixed(2), y: '0', width: w.toFixed(2), height: '14', fill: fill });
       x += w;
       return rect;
     });
+    function color(seg, i) { return seg.group === 'ranked' ? 'var(--accent)' : greys[i % greys.length]; }
     return h('section', { class: 'ledger' }, [
       h('h2', { text: 'All ' + total + ' protocols' }),
       se('svg', { class: 'stack', viewBox: '0 0 1000 14', role: 'img', 'aria-label': 'Every protocol in the snapshot' }, rects),
       h('ul', { class: 'legend' }, segs.map(function (seg, i) {
-        var fill = seg.label === 'Ranked' ? '#e0a15c' : greys[(i + greys.length - 1) % greys.length];
+        var fill = color(seg, i);
         return h('li', null, [h('span', { class: 'swatch', style: 'background:' + fill }), seg.label + ' ' + seg.count]);
       })),
     ]);
   }
 
+  function fitCoverage() {
+    return DATA.counts.watchlist_in_fit + ' of ' + DATA.counts.watchlist + ' watchlist protocols are inside the odds fit';
+  }
+
   function termTable(compact) {
     var ev = DATA.evidence;
-    var odds = DATA.odds;
-    if (compact) {
-      var dropped = ev.terms.filter(function (t) { return !t.kept; }).map(function (t) { return t.term + ' ' + times(t.loo_median) + ' tested, not kept'; });
-      return h('p', { class: 'oneline', text: 'Log-log TVL kept ' + times(ev.heldout.loo_median) + ' loo vs ' + times(ev.flat.median) + ' flat' + (dropped.length ? '; ' + dropped.join('; ') : '') + '. Odds even/odd Brier ' + odds.brier.toFixed(3) + ' AUC ' + odds.auc.toFixed(3) + ', five-fold Brier ' + odds.fold_brier.toFixed(3) + ' AUC ' + odds.fold_auc.toFixed(3) + '.' });
-    }
+    var fold = ev.odds_model.folds + '-fold';
+    var oddsRows = ev.odds_terms.filter(term => !compact || term.kind !== 'logistic' || term.shipped);
     var fit = h('table', null, [
-      h('caption', { class: 'fn', text: 'impliedValue() terms' }),
+      h('caption', { text: 'Value miss · ' + times(ev.flat.median) + ' flat · ' + Math.round(ev.band_coverage * 100) + '% of left-out caps inside band' }),
       h('thead', null, [h('tr', null, [h('th', { text: 'Value term' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'LOO' }), h('th', { class: 'num', text: 'Walk' })])]),
-      h('tbody', null, ev.terms.map(function (term, i) {
+      h('tbody', null, ev.terms.map(function (term) {
         return h('tr', null, [
           h('td', { text: term.term }),
-          h('td', { text: i === 0 ? 'baseline' : term.kept ? 'kept' : 'tested, not kept' }),
+          h('td', { text: termStatus(term) }),
           h('td', { class: 'num', text: times(term.loo_median) }),
           h('td', { class: 'num', text: times(term.walk_median) }),
         ]);
       })),
     ]);
-    var ladder = h('table', null, [
-      h('caption', { class: 'fn', text: 'oddsOf() terms, two held-out tests' }),
-      h('thead', null, [h('tr', null, [h('th', { text: 'Odds term' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'Even B' }), h('th', { class: 'num', text: 'Even AUC' }), h('th', { class: 'num', text: '5-fold B' }), h('th', { class: 'num', text: '5-fold AUC' })])]),
-      h('tbody', null, ev.odds_terms.map(function (term, i) {
+    var ladder = h('table', { class: 'odds-tests' }, [
+      h('caption', { text: 'Token record · ' + (DATA.odds.train + DATA.odds.test) + ' eligible · ' + fitCoverage() }),
+      h('thead', null, [h('tr', null, [h('th', { text: 'Odds model' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'Even/odd Brier' }), h('th', { class: 'num', text: 'AUC' }), h('th', { class: 'num', text: fold + ' Brier' }), h('th', { class: 'num', text: 'AUC' })])]),
+      h('tbody', null, oddsRows.map(function (term) {
         return h('tr', null, [
-          h('td', { text: term.term }),
-          h('td', { text: i === 0 ? 'baseline' : term.kept ? 'kept' : 'tested, not kept' }),
+          h('td', { text: compact && term.kind === 'logistic' ? 'Ridge logistic' : term.term }),
+          h('td', { text: termStatus(term) }),
           h('td', { class: 'num', text: term.brier.toFixed(3) }),
           h('td', { class: 'num', text: term.auc.toFixed(3) }),
           h('td', { class: 'num', text: term.fold_brier.toFixed(3) }),
@@ -379,20 +279,32 @@
         ]);
       })),
     ]);
-    return h('section', { class: 'terms' }, [fit, ladder]);
+    var boot = ev.odds_bootstrap;
+    var signs = boot && h('section', { class: 'signs' }, [
+      h('h3', { text: 'Odds coefficient sign held · ' + boot.refits + ' bootstrap refits' }),
+      h('dl', null, boot.terms.map(function (term) {
+        var sign = term.sign > 0 ? '+' : term.sign < 0 ? '−' : '0';
+        return h('div', null, [h('dt', { text: term.label + ' (' + sign + ')' }), h('dd', { text: shareLabel(term.share) })]);
+      })),
+    ]);
+    return h('section', { class: 'terms' + (compact ? ' cover-evidence' : '') + (boot ? ' with-signs' : '') }, [fit, ladder, signs]);
+  }
+
+  function termStatus(term) {
+    if (term.kind === 'base') return 'baseline';
+    if (term.shipped) return 'shipped';
+    return term.kept ? 'kept' : 'tested, not kept';
   }
 
   function auditCounts() {
     var rows = DATA.rows;
     var recomputed = 0;
-    var have = {};
     for (var i = 0; i < rows.length; i += 1) {
       var row = rows[i];
-      have[row.slug] = true;
-      if (impliedValue(row.tvl_usd, row.change_7d, row.age_days, row.category) === row.implied_value_usd) recomputed += 1;
+      if (impliedValue(row) === row.implied_value_usd) recomputed += 1;
     }
     var watch = 0;
-    DATA.watchlist.forEach(function (slug) { if (have[slug]) watch += 1; });
+    DATA.watchlist.forEach(function (slug) { if (bySlug.has(slug)) watch += 1; });
     return { watch: watch, recomputed: recomputed };
   }
 
@@ -400,29 +312,30 @@
     var rows = DATA.rows;
     var ranks = true;
     var order = true;
-    var steps = true;
+    var minSteps = Infinity, maxSteps = 0, shortest = Infinity, longest = 0;
     var counted = auditCounts();
-    var recomputed = counted.recomputed;
-    var watch = counted.watch;
     for (var i = 0; i < rows.length; i += 1) {
       var row = rows[i];
       if (row.rank !== i + 1) ranks = false;
       if (i > 0 && row.implied_value_usd > rows[i - 1].implied_value_usd) order = false;
-      if (row.farm_steps.length < 8 || row.farm_steps.length > 10) steps = false;
+      minSteps = Math.min(minSteps, row.farm_steps.length);
+      maxSteps = Math.max(maxSteps, row.farm_steps.length);
       for (var s = 0; s < row.farm_steps.length; s += 1) {
         var n = row.farm_steps[s].trim().length;
-        if (n < 20 || n > 600) steps = false;
+        shortest = Math.min(shortest, n);
+        longest = Math.max(longest, n);
       }
     }
     var total = 0;
     DATA.ledger.forEach(function (seg) { total += seg.count; });
     var checks = [
-      [ranks, 'Ranks 1–' + rows.length],
+      [ranks, 'Ranks ' + rows[0].rank + '–' + rows.at(-1).rank],
       [order, 'Values never rise'],
-      [watch === DATA.watchlist.length, 'Watchlist ' + watch + '/' + DATA.watchlist.length],
-      [steps, 'Steps 8–10, 20–600 characters'],
+      [counted.watch === DATA.watchlist.length, 'Watchlist ' + counted.watch + '/' + DATA.watchlist.length],
+      [minSteps === rules.plan_steps && maxSteps === rules.plan_steps && shortest >= rules.min_step_chars && longest <= rules.max_step_chars,
+        'Board steps ' + (minSteps === maxSteps ? minSteps : minSteps + '–' + maxSteps) + ' · ' + shortest + '–' + longest + ' characters'],
       [total === DATA.counts.protocols, 'Ledger ' + total + '/' + DATA.counts.protocols],
-      [recomputed === rows.length, recomputed + '/' + rows.length + ' recomputed'],
+      [counted.recomputed === rows.length, counted.recomputed + '/' + rows.length + ' recomputed'],
     ];
     return h('div', { class: 'tickwrap' }, [
       fn('integrity()'),
@@ -447,30 +360,14 @@
     return h('span', { class: 'badge off', text: 'Off-list' });
   }
 
-  function whenLabel(role, hold, day) {
-    if (day) return day;
-    if (role === 'safety' || role === 'verify' || role === 'open') return 'Day 0';
-    if (role === 'follow') return 'Day 1';
-    if (role === 'hold') return 'Days 0–' + hold;
-    if (role === 'mid') return 'Day ' + Math.max(1, Math.round(hold / 2));
-    if (role === 'weekly') return 'Weekly ×' + Math.max(1, Math.round(hold / 7));
-    if (role === 'close' || role === 'exit') return 'Day ' + hold;
-    return 'each move';
-  }
-
-  function planSteps(row) {
-    var key = String(state.deposit) === '1000' ? '1000' : '10000';
-    return DATA.plans[row.slug][key];
-  }
-
   function stepList(row, deposit) {
     var econ = economics(row, deposit);
-    var steps = planSteps(row);
+    var steps = DATA.plans[row.slug][deposit];
     var items = steps.map(function (s) {
       return h('li', { class: 'step' }, [
         h('p', { text: s.act }),
         h('div', { class: 'chips' }, [
-          h('span', { class: 'mini', text: 'WHEN ' + whenLabel(s.role, row.hold_days, s.day) }),
+          h('span', { class: 'mini', text: 'WHEN ' + s.day }),
           h('span', { class: 'mini', text: 'COST ' + s.cost }),
           h('span', { class: 'mini', text: 'TIME ' + s.time }),
         ]),
@@ -478,7 +375,7 @@
     });
     return h('div', null, [
       h('ol', { class: 'steps' }, items),
-      h('p', { class: 'total', text: 'All in: ' + steps.length + ' steps over ' + row.hold_days + ' days on ' + money(deposit) + ': net ' + money(econ.net) + ', ' + money(econ.perHour) + '/h' }),
+      h('p', { class: 'total', text: 'Budget: ' + steps.length + ' steps · ' + row.hold_days + ' days holding ' + money(deposit) + ' · ' + row.work_minutes + ' active minutes · ' + money(row.gas_total_usd) + ' gas. Net ' + money(econ.net) + ' · ' + money(econ.perHour) + '/h.' }),
     ]);
   }
 
@@ -488,7 +385,7 @@
       if (state.watch && !row.watchlist) return false;
       if (state.category && row.category !== state.category) return false;
       if (state.chain && row.primary_chain !== state.chain) return false;
-      if (state.band && bandOf(row.tvl_usd) !== state.band) return false;
+      if (state.band && rules.tvl_bands.findLast(function (b) { return row.tvl_usd >= b.min; }).label !== state.band) return false;
       if (state.minIv) {
         var floorIv = Number(state.minIv);
         if (isFinite(floorIv) && floorIv > 0 && row.implied_value_usd < floorIv * 1000000) return false;
@@ -553,38 +450,25 @@
     var tvlSum = 0;
     var implSum = 0;
     rows.forEach(function (row) { tvlSum += row.tvl_usd; implSum += row.implied_value_usd; });
-    var categories = [];
-    var chains = [];
-    var seen = {};
-    var seenChain = {};
-    DATA.rows.forEach(function (row) {
-      if (!seen[row.category]) { seen[row.category] = true; categories.push(row.category); }
-      if (!seenChain[row.primary_chain]) { seenChain[row.primary_chain] = true; chains.push(row.primary_chain); }
-    });
-    categories.sort();
-    chains.sort();
-    var bands = [['under-100m', 'Under $100M'], ['100-250m', '$100–250M'], ['250m-1b', '$250M–1B'], ['over-1b', 'Over $1B']];
-    var bandText = '';
-    bands.forEach(function (b) { if (b[0] === state.band) bandText = b[1]; });
+    var categories = Array.from(new Set(DATA.rows.map(row => row.category))).sort();
+    var chains = Array.from(new Set(DATA.rows.map(row => row.primary_chain))).sort();
     var tally = liveTally(DATA.rows);
-    var deps = [['1000', '$1k'], ['10000', '$10k']];
-    var shares = [[0.035, '3.5%'], [0.07, '7%'], [0.14, '14%']];
     var chips = [];
     if (state.q.trim()) chips.push(h('button', { type: 'button', class: 'chip', text: 'Search ' + state.q.trim() + ' ×', onclick: function () { state.q = ''; render(); } }));
     if (state.watch) chips.push(h('button', { type: 'button', class: 'chip', text: 'Watchlist ×', onclick: function () { state.watch = false; render(); } }));
     if (state.category) chips.push(h('button', { type: 'button', class: 'chip', text: state.category + ' ×', onclick: function () { state.category = ''; render(); } }));
     if (state.chain) chips.push(h('button', { type: 'button', class: 'chip', text: 'Chain ' + state.chain + ' ×', onclick: function () { state.chain = ''; render(); } }));
-    if (state.band) chips.push(h('button', { type: 'button', class: 'chip', text: bandText + ' ×', onclick: function () { state.band = ''; render(); } }));
+    if (state.band) chips.push(h('button', { type: 'button', class: 'chip', text: state.band + ' ×', onclick: function () { state.band = ''; render(); } }));
     if (state.minIv) chips.push(h('button', { type: 'button', class: 'chip', text: 'Implied ≥ $' + state.minIv + 'M ×', onclick: function () { state.minIv = ''; render(); } }));
     if (state.verdict) chips.push(h('button', { type: 'button', class: 'chip', text: state.verdict + ' ×', onclick: function () { state.verdict = ''; render(); } }));
     if (chips.length) chips.push(h('button', { type: 'button', class: 'chip', text: 'Clear filters', onclick: function () { state.q = ''; state.watch = false; state.category = ''; state.chain = ''; state.band = ''; state.minIv = ''; state.verdict = ''; render(); } }));
     return h('div', { class: 'controls' }, [
       h('button', { id: 'reset', text: 'Reset', onclick: resetView }),
-      h('div', { class: 'seg' }, deps.map(function (item) {
-        return h('button', { type: 'button', 'data-dep': item[0], 'aria-pressed': String(state.deposit) === item[0] ? 'true' : 'false', text: item[1], onclick: function () { state.deposit = item[0]; render(); } });
+      h('div', { class: 'seg' }, rules.deposits_usd.map(function (dep) {
+        return h('button', { type: 'button', 'data-dep': dep, 'aria-pressed': depositOf() === dep, text: depositLabel(dep), onclick: function () { state.deposit = String(dep); render(); } });
       })),
-      h('div', { class: 'seg' }, shares.map(function (item) {
-        return h('button', { type: 'button', 'data-share': String(item[0]), 'aria-pressed': state.share === item[0] ? 'true' : 'false', text: item[1], onclick: function () { state.share = item[0]; render(); } });
+      h('div', { class: 'seg' }, DATA.drop_shares.map(function (share) {
+        return h('button', { type: 'button', 'data-share': share, 'aria-pressed': state.share === share, text: shareLabel(share), onclick: function () { state.share = share; render(); } });
       })),
       h('input', { id: 'q', type: 'search', placeholder: 'Search', value: state.q, oninput: function (ev) { state.q = ev.target.value; render(); } }),
       h('label', { class: 'toggle' }, [
@@ -597,8 +481,8 @@
       h('select', { id: 'chain', onchange: function (ev) { state.chain = ev.target.value; render(); } }, [h('option', { value: '', text: 'All chains' })].concat(chains.map(function (c) {
         return h('option', { value: c, text: c, selected: c === state.chain ? 'selected' : null });
       }))),
-      h('select', { id: 'band', onchange: function (ev) { state.band = ev.target.value; render(); } }, [h('option', { value: '', text: 'All TVL bands' })].concat(bands.map(function (b) {
-        return h('option', { value: b[0], text: b[1], selected: b[0] === state.band ? 'selected' : null });
+      h('select', { id: 'band', onchange: function (ev) { state.band = ev.target.value; render(); } }, [h('option', { value: '', text: 'All TVL bands' })].concat(rules.tvl_bands.map(function (b) {
+        return h('option', { value: b.label, text: b.label, selected: b.label === state.band ? 'selected' : null });
       }))),
       h('input', { id: 'miniv', type: 'number', min: '0', step: '1', placeholder: 'Min implied $M', value: state.minIv, oninput: function (ev) { state.minIv = ev.target.value; render(); } }),
       h('div', { class: 'seg', id: 'verdict' }, [['', 'All ' + (tally.FARM + tally.MARGINAL + tally.SKIP)]].concat(['FARM', 'MARGINAL', 'SKIP'].map(function (v) {
@@ -617,14 +501,10 @@
 
   function compareTray() {
     if (state.compare.length === 0) return null;
-    var cols = state.compare.map(function (slug) {
-      var row = null;
-      for (var i = 0; i < DATA.rows.length; i += 1) if (DATA.rows[i].slug === slug) row = DATA.rows[i];
-      return row;
-    }).filter(Boolean);
+    var cols = state.compare.map(slug => bySlug.get(slug));
     var fields = [
       ['TVL', function (row) { return money(row.tvl_usd); }],
-      ['7D', function (row) { return row.change_7d === null ? '—' : (row.change_7d > 0 ? '+' : '') + row.change_7d.toFixed(1) + '%'; }],
+      [week, function (row) { return row.change_7d === null ? '—' : (row.change_7d > 0 ? '+' : '') + row.change_7d.toFixed(1) + '%'; }],
       ['Age', function (row) { return ageText(row.age_days); }],
       ['Odds', function (row) { return pct(row.p_token); }],
       ['If it launches', function (row) { return money(row.launch_value_usd); }],
@@ -646,9 +526,7 @@
         h('tbody', null, fields.map(function (field) {
           return h('tr', null, [h('th', { text: field[0] })].concat(cols.map(function (row) {
             if (field[0] === 'Verdict') {
-              var econ = economics(row, depositOf(row));
-              var v = verdictOf(econ.net, econ.perHour);
-              return h('td', null, [pill(v)]);
+              return h('td', null, [pill(field[1](row))]);
             }
             return h('td', { class: 'num', text: field[1](row) });
           })));
@@ -676,7 +554,7 @@
             onchange: function () { toggleCompare(row.slug); },
           }),
         ]),
-        h('td', { class: 'num' }, [h('div', { text: String(row.rank) }), h('div', { class: 'band', text: row.rank_lo + '–' + row.rank_hi })]),
+        h('td', { class: 'num' }, [h('div', { text: String(row.rank) }), h('div', { class: 'band', title: rankMethod, text: row.rank_lo + '–' + row.rank_hi })]),
         h('td', null, [
           h('button', { type: 'button', class: 'name-btn', text: row.name, onclick: function () { go(row.slug); } }),
           tier(row),
@@ -704,7 +582,7 @@
       }
     });
     var emptyWhy = 'No row matches these filters. Clear a chip or widen the search.';
-    var echo = ({1000:'$1k',10000:'$10k'}[state.deposit]) + ' at ' + ({0.035:'3.5%',0.07:'7%',0.14:'14%'}[state.share]) + ' drop share';
+    var echo = depositLabel(depositOf()) + ' at ' + shareLabel(state.share) + ' drop share';
     var focused = state.sort.key === 'hour' && state.compare.length;
     return h('div', { id: 'main' }, [
       focused ? null : h('p', { class: 'sep', text: 'Sandbox: deposit and drop share rerun verdicts, net and net/hour. Implied value and rank do not move. ' + echo }),
@@ -718,8 +596,8 @@
           h('th', { text: 'Chain' }),
           h('th', { text: 'Category' }),
           sortHead('TVL', 'tvl', true),
-          sortHead('7D', 'change', true),
-          sortHead('No-token age', 'age', true),
+          sortHead(week, 'change', true),
+          sortHead('Age', 'age', true),
           sortHead('Odds', 'odds', true),
           sortHead('If it launches', 'launch', true),
           sortHead('Implied value', 'implied', true),
@@ -753,47 +631,36 @@
     var verdict = verdictOf(econ.net, econ.perHour);
     var e = DATA.evidence;
     var anchor = Math.exp(e.beta[0] + e.beta[1] * (Math.log(row.tvl_usd) - e.center_log_tvl));
-    var deps = [[1000, '$1k'], [10000, '$10k']];
-    var shares = [0.035, 0.07, 0.14];
-    var saved = state.share;
-    var gridRows = shares.map(function (share) {
-      state.share = share;
-      var cells = deps.map(function (item) {
-        var cell = economics(row, item[0]);
+    var gridRows = DATA.drop_shares.map(function (share) {
+      var cells = rules.deposits_usd.map(function (size) {
+        var cell = economicsAt(row, size, share);
         var v = verdictOf(cell.net, cell.perHour);
-        var on = Number(state.deposit) === item[0] && saved === share;
+        var on = dep === size && state.share === share;
         return h('td', { class: on ? 'on' : '' }, [money(cell.net), ' ', pill(v)]);
       });
-      state.share = saved;
       return h('tr', null, [h('th', { text: pct(share) })].concat(cells));
     });
-    var change = row.change_7d === null ? 'no 7-day print' : (row.change_7d > 0 ? '+' : '') + row.change_7d.toFixed(1) + '% over 7 days';
-    var vsBill = verdict === 'FARM'
-      ? 'Net ' + money(econ.net) + ' and ' + money(econ.perHour) + '/h beat the 4% T-bill charge of ' + money(econ.charge) + ' and the $25/h bar, so FARM.'
-      : verdict === 'MARGINAL'
-        ? 'Net ' + money(econ.net) + ' beats the 4% T-bill charge of ' + money(econ.charge) + ' but ' + money(econ.perHour) + '/h is under $25/h, so MARGINAL.'
-        : 'Net ' + money(econ.net) + ' does not cover gas, fees and the 4% T-bill charge of ' + money(econ.charge) + ', so SKIP.';
+    var change = row.change_7d === null ? 'no weekly print' : (row.change_7d > 0 ? '+' : '') + row.change_7d.toFixed(1) + '% over ' + rules.growth_days + ' days';
+    var vsBill = money(econ.net) + ' net after gas, fees and ' + money(econ.charge) + ' in T-bill interest; ' + money(econ.perHour) + '/h against a ' + hourlyBar + ' farming threshold.';
     var frac = DATA.exit_tvl_fraction;
-    var tvlDown = impliedValue(row.tvl_usd * frac, row.change_7d, row.age_days, row.category);
-    var flat7 = impliedValue(row.tvl_usd, 0, row.age_days, row.category);
-    var ageShift = ageMove(row.age_days);
-    var aged = impliedValue(row.tvl_usd, row.change_7d, ageShift.age, row.category);
-    var tvlUp = tvlMove(row.tvl_usd, true);
-    var tvlHalf = tvlMove(row.tvl_usd, false);
-    var recorded = impliedValue(row.tvl_usd, row.change_7d, row.age_days, row.category);
+    var tvlDown = impliedValue(row, row.tvl_usd * frac);
+    var flat7 = impliedValue(row, row.tvl_usd, 0);
+    var aged = impliedValue(row, row.tvl_usd, row.change_7d, row.age_days === null ? null : row.age_days + rules.age_shift_days);
+    var multiple = rules.tvl_scenario_multiple;
+    var recorded = impliedValue(row);
     return h('article', { id: 'main' }, [
       h('button', { type: 'button', class: 'back', text: 'Back to the board', onclick: function () { go(''); } }),
       h('div', { class: 'detail' }, [
         h('h2', { text: row.name }),
         h('p', { class: 'iv' }, [fn('impliedValue()'), ' ', money(row.implied_value_usd)]),
-        h('p', { class: 'rk', text: '#' + row.rank + ' of ' + DATA.rows.length + ' · rank ' + row.rank_lo + '–' + row.rank_hi + ', p25–p75 of 80 residual-resample draws' }),
+        h('p', { class: 'rk', text: '#' + row.rank + ' of ' + DATA.rows.length + ' · rank ' + row.rank_lo + '–' + row.rank_hi + ': ' + rankMethod }),
         h('p', { class: 'verdict-line' }, [pill(verdict), ' ', vsBill]),
         h('p', { class: 'facts' }, [
           row.category + ' · ',
           h('span', { text: 'TVL ' + money(row.tvl_usd) }),
           ' · ' + change,
           ' · listed ' + (row.listed_at || 'without a date'),
-          ' · ' + ageText(row.age_days) + ' with no token · model deposit ' + money(row.deposit_usd),
+           ' · age ' + ageText(row.age_days) + ' · records no token · selected deposit ' + money(dep),
         ]),
       ]),
       h('div', { class: 'detail-stack' }, [
@@ -804,16 +671,15 @@
           ]),
           h('section', { class: 'panel' }, [
           h('h3', null, [fn('impliedValue()'), ' / ', fn('oddsOf()')]),
-          h('p', { class: 'muted', text: 'P is the share of similar protocols in this category that already record a token, not a launch forecast.' }),
+           h('p', { class: 'muted', text: 'P = ' + pct(row.p_token) + ', the estimated share of similar protocols that already record a token. ' + (row.odds_in_fit ? DATA.odds.model + ' fit.' : row.odds_level + (Object.hasOwn(e.odds_model.category_rate, row.category) ? '.' : ' (eligible base rate; no category peers in the fit).')) }),
           h('dl', null, [
             h('dt', { text: 'Log-TVL anchor' }), h('dd', { text: money(anchor) + ' · β ' + e.beta[0].toFixed(3) + '+' + e.beta[1].toFixed(3) + ' · loo ' + times(e.heldout.loo_median) }),
-            h('dt', { text: '7-day carry, clamp ±25%' }), h('dd', { text: '× ' + row.carry.toFixed(3) }),
+             h('dt', { text: 'Weekly carry, clamp ±' + shareLabel(rules.carry_cap) }), h('dd', { text: '× ' + row.carry.toFixed(3) }),
             h('dt', { text: 'If it launches' }), h('dd', { text: money(row.launch_value_usd) }),
             h('dt', { text: 'Implied' }), h('dd', { text: money(row.implied_value_usd) }),
           ]),
-          h('ol', { class: 'ladder' }, e.odds_terms.map(function (term, i) {
-            var mark = i === 0 ? 'baseline' : (term.kept ? 'kept' : 'tested, not kept');
-            return h('li', { text: (i ? '+ ' : '') + term.term + ' · ' + mark + ' · even Brier ' + term.brier.toFixed(3) + ' AUC ' + term.auc.toFixed(3) + ' · 5-fold Brier ' + term.fold_brier.toFixed(3) + ' AUC ' + term.fold_auc.toFixed(3) });
+           h('ol', { class: 'ladder' }, e.odds_terms.map(function (term) {
+             return h('li', { text: term.term + ' · ' + termStatus(term) + ' · even/odd Brier ' + term.brier.toFixed(3) + ' AUC ' + term.auc.toFixed(3) + ' · ' + e.odds_model.folds + '-fold Brier ' + term.fold_brier.toFixed(3) + ' AUC ' + term.fold_auc.toFixed(3) });
           })),
         ]),
         h('section', { class: 'panel' }, [
@@ -823,10 +689,10 @@
             h('tbody', null, [
               h('tr', { class: 'as-recorded' }, [h('td', { text: 'As recorded' }), h('td', { class: 'num', text: money(recorded) })]),
               h('tr', null, [h('td', { text: 'TVL −' + Math.round((1 - frac) * 100) + '%' }), h('td', { class: 'num', text: money(tvlDown) })]),
-              h('tr', null, [h('td', { text: tvlUp.label }), h('td', { class: 'num', text: money(impliedValue(tvlUp.tvl, row.change_7d, row.age_days, row.category)) })]),
-              h('tr', null, [h('td', { text: tvlHalf.label }), h('td', { class: 'num', text: money(impliedValue(tvlHalf.tvl, row.change_7d, row.age_days, row.category)) })]),
-              h('tr', null, [h('td', { text: '7D 0%' }), h('td', { class: 'num', text: money(flat7) })]),
-              h('tr', null, [h('td', { text: ageShift.label }), h('td', { class: 'num', text: money(aged) })]),
+              h('tr', null, [h('td', { text: 'TVL ×' + multiple }), h('td', { class: 'num', text: money(impliedValue(row, row.tvl_usd * multiple)) })]),
+              h('tr', null, [h('td', { text: 'TVL ÷' + multiple }), h('td', { class: 'num', text: money(impliedValue(row, row.tvl_usd / multiple)) })]),
+              h('tr', null, [h('td', { text: 'Flat weekly TVL' }), h('td', { class: 'num', text: money(flat7) })]),
+              h('tr', null, [h('td', { text: row.age_days === null ? 'Listing age unknown' : 'Listing age +' + rules.age_shift_days + ' days' }), h('td', { class: 'num', text: money(aged) })]),
             ]),
           ]),
         ]),
@@ -845,7 +711,7 @@
           h('h3', { text: 'Verdict at this deposit and drop share' }),
           h('p', { class: 'muted' }, [money(dep) + ' · ' + pct(state.share) + ' · ', pill(verdict)]),
           h('table', { class: 'grid3' }, [
-            h('thead', null, [h('tr', null, [h('th', { text: 'Drop share' }), h('th', { text: '$1k' }), h('th', { text: '$10k' })])]),
+            h('thead', null, [h('tr', null, [h('th', { text: 'Drop share' })].concat(rules.deposits_usd.map(function (size) { return h('th', { text: depositLabel(size) }); })))]),
             h('tbody', null, gridRows),
           ]),
         ]),
@@ -855,7 +721,7 @@
             h('dt', { text: 'Modelled drop' }), h('dd', { text: money(econ.drop) }),
             h('dt', { text: 'Gas' }), h('dd', { text: money(row.gas_total_usd) }),
             h('dt', { text: 'Fees' }), h('dd', { text: money(econ.fee) }),
-            h('dt', { text: 'T-bill, 4%' }), h('dd', { text: money(econ.charge) }),
+            h('dt', { text: 'T-bill, ' + shareLabel(rules.capital_apr) }), h('dd', { text: money(econ.charge) }),
             h('dt', { text: 'Net' }), h('dd', { text: money(econ.net) }),
             h('dt', { text: 'Net/hour' }), h('dd', { text: money(econ.perHour) }),
             h('dt', { text: 'Verdict' }), h('dd', null, [pill(verdict)]),
@@ -961,7 +827,7 @@
       integrity(),
       h('section', { class: 'chart-card' }, [
         h('h2', { text: 'Market cap against TVL' }),
-        h('p', { class: 'muted', text: DATA.evidence.comparable_count + ' traded tokens. Slope ' + DATA.evidence.line.slope.toFixed(2) + '. The band is the 25th to 75th residual.' }),
+        h('p', { class: 'muted', text: DATA.evidence.comparable_count + ' traded tokens. Slope ' + DATA.evidence.line.slope.toFixed(2) + '. Shading: ' + bandLabel + ' of fitted log-cap residuals.' }),
         scatter(),
       ]),
     ]);
@@ -971,34 +837,29 @@
     var active = document.activeElement;
     var keepId = active && active.id ? active.id : '';
     var keepPos = (active && typeof active.selectionStart === 'number') ? active.selectionStart : null;
-    var slug = detailSlug();
     var hash = currentHash();
-    var row = null;
-    if (slug) {
-      for (var i = 0; i < DATA.rows.length; i += 1) if (DATA.rows[i].slug === slug) row = DATA.rows[i];
-    }
+    var row = bySlug.get(hash);
+    var focused = false;
     var page;
     if (row) page = detail(row);
     else if (hash === 'evidence') page = evidence();
     else if (hash === 'comps') page = comps();
     else {
-      var focused = state.sort.key === 'hour' && state.compare.length;
+      focused = state.sort.key === 'hour' && state.compare.length;
       var tight = !!(state.q.trim() || state.category || state.chain || state.band || state.minIv || state.verdict || state.watch || state.compare.length || Object.keys(state.open).length || state.sort.key !== 'rank');
       var ev = DATA.evidence;
-      var audit = auditCounts();
-      var line = h('p', { class: 'evidence-line', text: times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat · Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3) + ' · Watchlist ' + audit.watch + '/' + DATA.watchlist.length + ' · ' + audit.recomputed + '/' + DATA.rows.length + ' recomputed' });
       if (focused) {
-        page = h('div', null, [h('p', { class: 'evidence-line', text: line.textContent + ' · ' + separationText() + ' · Ranks 1–' + DATA.rows.length + ' · Values never rise · Steps 8–10, 20–600 characters · Ledger ' + DATA.counts.protocols + '/' + DATA.counts.protocols }), board()]);
+        var line = times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat · Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3);
+        page = h('div', null, [h('p', { class: 'evidence-line', text: line + ' · ' + DATA.separation_text }), integrity(), board()]);
       } else {
-        var head = [stats(), separationLine(), integrity()];
+        var head = [termTable(true), h('p', { class: 'sep', text: DATA.separation_text }), integrity()];
         page = tight
           ? h('div', null, head.concat([board()]))
-          : h('div', null, head.concat([termTable(true), ledger(true), farmCaption(), board()]));
+          : h('div', null, head.concat([ledger(true), farmCaption(), board()]));
       }
     }
     var y = window.scrollY;
-    var focusedTop = !detailSlug() && currentHash() !== 'evidence' && currentHash() !== 'comps' && state.sort.key === 'hour' && state.compare.length;
-    app.replaceChildren(h('div', { class: 'wrap' }, [header(!focusedTop), tabs(), page]));
+    app.replaceChildren(h('div', { class: 'wrap' }, [header(!focused), tabs(), page]));
     window.scrollTo(0, y);
     if (keepId) {
       var el = document.getElementById(keepId);

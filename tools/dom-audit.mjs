@@ -1,5 +1,5 @@
 // Dev-only. Clip audit plus a farm-step dollar oracle against a local main.ts output.
-// Usage: node tools/dom-audit.mjs out
+// Usage: node tools/dom-audit.mjs out /path/to/snapshot.json
 // Never imported by main.ts. Uses the system Chrome over the local DevTools port.
 
 import { spawn } from 'node:child_process';
@@ -7,7 +7,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
-import { applyState } from './states.mjs';
+import { buildFarmSteps } from '../lib/model.ts';
+import { applyState, boardAssert } from './states.mjs';
 
 const snapPath = process.argv[3] || '';
 if (!snapPath) throw new Error('snapshot path required');
@@ -96,6 +97,48 @@ const GAPS = `(() => {
   return bad;
 })()`;
 
+// Read the cost and time printed on each selectable plan, independently of the plan builder.
+function planBudgets() {
+  const d = window.RADAR;
+  const rules = d.settings;
+  const cents = amount => Math.round(amount * 100);
+  let plans = 0, shortest = Infinity, longest = 0;
+  for (const row of d.rows) {
+    for (const deposit of rules.deposits_usd) {
+      const steps = d.plans[row.slug][deposit];
+      const where = `${row.slug} at $${deposit}`;
+      if (steps.length !== rules.plan_steps) return { error: `${where}: step count` };
+      let gas = 0, minutes = 0;
+      for (const step of steps) {
+        const line = `${step.day}: ${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
+        shortest = Math.min(shortest, line.length);
+        longest = Math.max(longest, line.length);
+        if (!/^Days? \d/.test(step.day) || !step.cost || !step.time || line.length < rules.min_step_chars || line.length > rules.max_step_chars) {
+          return { error: `${where}: ${step.role} format` };
+        }
+        const tx = step.cost.match(/\$([\d.]+) gas/);
+        if (tx) gas += cents(Number(tx[1]));
+        if (step.role === 'hold') {
+          const cost = step.cost.match(/^\$([\d,]+) held; \$([\d.]+) fees \+ \$([\d.]+) T-bill$/);
+          if (!cost || Number(cost[1].replaceAll(',', '')) !== deposit || cents(Number(cost[2])) !== cents(deposit * row.fee_rate) ||
+              cents(Number(cost[3])) !== cents(deposit * rules.capital_apr * row.hold_days / rules.days_per_year)) {
+            return { error: `${where}: holding budget` };
+          }
+        } else if (step.role === 'weekly') {
+          const repeat = step.time.match(/^(\d+) minutes? a week for (\d+) weeks$/);
+          if (!repeat) return { error: `${where}: weekly time` };
+          minutes += Number(repeat[1]) * Number(repeat[2]);
+        } else if (!step.time.startsWith('included in ')) {
+          minutes += Number.parseInt(step.time, 10);
+        }
+      }
+      if (gas !== cents(row.gas_total_usd) || minutes !== row.work_minutes) return { error: `${where}: ${gas} cents, ${minutes} minutes` };
+      plans++;
+    }
+  }
+  return { detail: `${plans} plans, ${shortest}–${longest} characters; gas, fees, T-bill and active minutes` };
+}
+
 let ws;
 let failed = 0;
 function report(name, ok, detail) {
@@ -164,9 +207,13 @@ try {
     const overlap = await evalJs(OVERLAP);
     report('overlap-' + name, overlap.length === 0, overlap.join(' || '));
     if (name === 'board') {
+      const cover = await evalJs(boardAssert);
+      report('default-view', Object.values(cover).every(Boolean), 'rank, caption, verdict tally and integrity');
+      const budgets = await evalJs(`(${planBudgets})()`);
+      report('plan-budgets', !budgets.error, budgets.error || budgets.detail);
       const geom = await evalJs(GEOM);
       report('first-row', geom.top <= 700, String(geom.top));
-      report('rows-16', geom.full >= 16, String(geom.full));
+      report('rows-20', geom.full >= 20, String(geom.full));
     }
     if (name === 'detail') {
       const gaps = await evalJs(GAPS);
@@ -179,7 +226,6 @@ try {
   }
 
   {
-    const { buildFarmSteps } = await import('../lib/model.ts');
     const snapshot = JSON.parse(readFileSync(snapPath, 'utf8'));
     const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
     await applyState('board', evalJs, delay);
@@ -264,6 +310,21 @@ try {
       return { cell: cell, shown: shown, again: money(again), match: cell === shown && again === row.implied_value_usd };
     })()`);
     report('as-recorded', !!(recorded && recorded.match), recorded ? `${recorded.cell} vs ${recorded.shown} vs ${recorded.again}` : 'missing');
+    const outside = await evalJs(`window.RADAR.rows.filter(r => !r.odds_in_fit).map(r => r.slug)`);
+    let fallbackOk = true;
+    for (const slug of outside) {
+      await evalJs(`location.hash = ${JSON.stringify(slug)}`);
+      await delay(100);
+      const ok = await evalJs(`(() => {
+        const r = window.RADAR.rows.find(r => r.slug === location.hash.slice(1));
+        const m = window.RADAR.evidence.odds_model;
+        const rate = m.category_rate[r.category] ?? m.base_rate;
+        return r.p_token === Math.round(rate * 1e6) / 1e6 && document.body.innerText.includes('outside the odds fit: category rate') &&
+          document.querySelector('.iv').innerText.endsWith(document.querySelector('.as-recorded .num').innerText);
+      })()`);
+      if (!ok) fallbackOk = false;
+    }
+    report('outside-odds-fit', fallbackOk, outside.join(', '));
   }
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();

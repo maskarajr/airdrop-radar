@@ -1,12 +1,13 @@
 // Token radar value model. Every figure comes from the snapshot: no name is special-cased.
 //
 // launch = exp(a + b × (log(tvl) − center)) × carry(change_7d)
-// implied_value_usd = round(launch × P(years with no token, 7-day band, TVL band, category))
+// implied_value_usd = round(launch × estimated share of peers that already record a token)
 //
 // a and b are the held-out log-log fit on tokens that already trade. The carry is one more week of
 // 7-day change, net of the snapshot median, clamped to ±25%. Rank follows the product.
 
-import { buildHeldout, type Evidence, type OddsScore } from './heldout.ts';
+import { buildHeldout, DAYS_PER_YEAR, MIDDLE_HALF, type Evidence, type OddsScore } from './heldout.ts';
+import { mulberry32 } from './random.ts';
 import type { Snapshot, SnapshotProtocol } from './types.ts';
 
 export type { Snapshot, SnapshotProtocol } from './types.ts';
@@ -76,15 +77,36 @@ export const DEFAULT_VIEW_DEPOSIT_USD = 10_000;
 export const VIEW_DEPOSITS_USD = [1_000, 10_000] as const;
 export const DROP_SHARES = [0.035, 0.07, 0.14] as const;
 
+const SETTINGS = {
+  deposits_usd: VIEW_DEPOSITS_USD,
+  default_share: DROP_SHARE,
+  capital_apr: CAPITAL_APR,
+  farm_per_hour: FARM_PER_HOUR,
+  carry_cap: CARRY_CAP,
+  days_per_year: DAYS_PER_YEAR,
+  growth_days: 7,
+  age_shift_days: 182,
+  tvl_scenario_multiple: 2,
+  rank_range: { draws: 80, seed: 0, quantiles: MIDDLE_HALF },
+  max_value_usd: 1e14,
+  plan_steps: 10,
+  min_step_chars: 20,
+  max_step_chars: 600,
+  tvl_bands: [
+    { min: 0, label: 'Under $100M' }, { min: 1e8, label: '$100–250M' },
+    { min: 2.5e8, label: '$250M–1B' }, { min: 1e9, label: '$1B and over' },
+  ],
+} as const;
+
 export const METHOD = {
   thesis:
-    'Implied value is what the position is worth if a token launches, times the chance it launches. The launch value is a log-log TVL fit, times one more week of 7-day change net of the snapshot median. The chance is a ridge logistic on ln TVL, years with no token, the 7-day change and the share of similar protocols that already record a token.',
+    'Implied value weights a fitted market cap by the share of similar protocols that already record a token. TVL anchors the cap; one more week of growth above or below the snapshot median adjusts it. The odds describe the snapshot, not a launch forecast.',
   formula:
-    'launch = exp(a + b × (ln TVL − center)) × (1 + clamp((change_7d − median_7d) / 100, −25%, 25%)). implied = round(launch × P). P is a ridge logistic on standardised ln TVL, age with no token (capped at ten years), 7-day change (clamped), and a leave-one-out peer record; 30 Newton steps, ridge 1.',
+    'launch = exp(a + b × (ln TVL − center)) × (1 + clamp((change_7d − median_7d) / 100, −25%, 25%)). implied = round(launch × P). The selected odds model supplies P inside its fit; outside it, use the eligible category rate, shrinking to the eligible base rate.',
   baseline:
     'The flat comparison fixes the elasticity at 1, so market cap moves one-for-one with TVL. Leave-one-out miss of the fitted slope is reported next to that flat miss.',
   odds:
-    'P(token) is fit on eligible protocols only: no CEX, bridge, liquid staking, wrapper, or wrapped, staked, bridged or versioned name. A protocol records a token when gecko_id or symbol is set. The peer record is the share of similar protocols in its category that already record a token, not a launch forecast. A term joins only when it lowers Brier on both the even/odd slug split and a five-fold split keyed by a hash of the slug. Tokens that already trade are kept separate.',
+    'P estimates the share of similar protocols that already record a token (gecko_id or symbol set). Fit on positive TVL, excluding CEX, bridges, liquid staking/restaking, stablecoin wrappers and wrapped, staked, bridged or versioned names. Each logistic addition must do at least as well on Brier on both held-out splits. Outside the fit use the smoothed category rate, or the eligible base rate for an unseen category.',
   farm:
     'Modelled drop = implied value × drop share × deposit / (TVL + deposit). Net = drop − gas − fees − a 4% T-bill over the hold. Net per hour divides by the minutes the plan names, not by the days the capital sits. FARM: net above zero and at least $25 an hour. MARGINAL: net above zero. SKIP: net at or below zero.',
   separation:
@@ -110,6 +132,10 @@ const EXCLUDED_CATEGORIES = new Set([
 ]);
 
 const VERSIONED_NAME = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const NAME_RULES = [
+  ['Versioned name', VERSIONED_NAME], ['Wrapped name', /wrapped/i],
+  ['Staked name', /\bstaked\b/i], ['Bridged name', /\bbridged\b/i],
+] as const;
 
 export type Playbook =
   | 'lending'
@@ -195,6 +221,7 @@ export interface BoardRow {
   work_minutes: number;
   drop_usd: number;
   p_token: number;
+  odds_in_fit: boolean;
   odds_tier: 'HIGH' | 'MED' | 'LOW';
   odds_level: string;
   expected_value_usd: number;
@@ -230,6 +257,7 @@ export interface Comparable {
 }
 
 export interface LedgerSegment {
+  group: 'ranked' | 'token' | 'aside';
   label: string;
   count: number;
 }
@@ -237,6 +265,7 @@ export interface LedgerSegment {
 export type VerdictTally = { FARM: number; MARGINAL: number; SKIP: number };
 
 export interface RadarData {
+  settings: typeof SETTINGS;
   as_of: string;
   source: string;
   floor_usd: number;
@@ -252,6 +281,7 @@ export interface RadarData {
     board: number;
     watchlist: number;
     watchlist_on_board: number;
+    watchlist_in_fit: number;
     early: number;
   };
   global_multiple: GlobalMultiple;
@@ -263,7 +293,7 @@ export interface RadarData {
   gas_default_usd: number;
   early_size: number;
   live_size: number;
-  /** One precomputed sentence: counts, then the largest set-aside names. */
+  /** Largest unranked protocols that record no token, by TVL. */
   separation_text: string;
   evidence: Evidence;
   odds: OddsScore;
@@ -315,28 +345,20 @@ export function isComparable(p: SnapshotProtocol): boolean {
   return !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0;
 }
 
-function isWrappedName(name: string): boolean {
-  if (VERSIONED_NAME.test(name)) return true;
-  const n = name.toLowerCase();
-  if (n.includes('wrapped')) return true;
-  if (/\bstaked\b/.test(n)) return true;
-  if (/\bbridged\b/.test(n)) return true;
-  return false;
+function setAsideReason(p: SnapshotProtocol): string | null {
+  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return p.category;
+  for (const [label, match] of NAME_RULES) if (match.test(p.name)) return label;
+  return null;
 }
 
 /** Pre-token rows the radar may add beyond the watchlist. */
 export function isEligibleAddition(p: SnapshotProtocol): boolean {
-  if (!isPreToken(p)) return false;
-  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
-  if (isWrappedName(p.name)) return false;
-  return true;
+  return isPreToken(p) && setAsideReason(p) === null;
 }
 
 /** Rows the odds fit may learn from: no CEX, bridge, liquid staking or wrapper names. */
 export function isOddsEligible(p: SnapshotProtocol): boolean {
-  if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
-  if (isWrappedName(p.name)) return false;
-  return true;
+  return p.tvl_usd > 0 && setAsideReason(p) === null;
 }
 
 export function growthFactor(change: number | null): number {
@@ -462,7 +484,7 @@ export function positionNet(
 ): PositionNet {
   const drop = implied * share * deposit / (tvl + deposit);
   const fee = deposit * feeRateValue;
-  const charge = (deposit * CAPITAL_APR * hold) / 365;
+  const charge = (deposit * CAPITAL_APR * hold) / DAYS_PER_YEAR;
   const net = drop - gas - fee - charge;
   const perHour = workMinutesValue > 0 ? net / (workMinutesValue / 60) : 0;
   return {
@@ -592,9 +614,7 @@ function dollars(n: number): string {
 }
 
 function gasPhrase(usd: number, chain: string): string {
-  if (usd < 0.1) return `under $0.10 of gas on ${chain}`;
-  const body = usd >= 10 || Number.isInteger(usd) ? dollars(usd) : `$${usd.toFixed(2)}`;
-  return `about ${body} of gas on ${chain}`;
+  return `$${usd.toFixed(2)} gas on ${chain}`;
 }
 
 function formatCompact(n: number): string {
@@ -611,8 +631,8 @@ function formatCompact(n: number): string {
 }
 
 function ageClause(age: number | null, hold: number): string {
-  if (age === null) return `The listed date is missing, so the years-with-no-token band is unknown and the hold is ${hold} days.`;
-  const years = (age / 365).toFixed(1);
+  if (age === null) return `The listing date is unknown; use the ${hold}-day hold for undated protocols.`;
+  const years = (age / DAYS_PER_YEAR).toFixed(1);
   return `It has been listed ${age} days (${years} years) and records no token, so the hold is ${hold} days.`;
 }
 
@@ -696,34 +716,25 @@ function reviewMinutes(hold: number, tvl: number): number {
   return Math.min(25, minutes);
 }
 
-function workMinutes(play: Playbook, tvl: number, hold: number): number {
+/** Allocate the existing active-work budget across the dated plan. Verification shares the
+ * preflight, and actions without a dedicated allowance share setup time. Midpoint and exit
+ * checks happen during the scheduled reviews; holding the deposit is elapsed time. */
+function activeMinutes(play: Playbook, tvl: number, hold: number): Record<FarmRole, number> {
   const setup = setupMinutes(tvl, hold);
-  const weeks = weeksOf(hold);
-  const safety = Math.max(5, Math.round(setup / 3));
-  const follow = Math.max(8, Math.round(setup * 0.6));
-  const log = 5 + weeks;
-  const weekly = reviewMinutes(hold, tvl) * weeks;
-  const close = Math.max(8, Math.round(setup * 0.5));
-  switch (play) {
-    case 'lending':
-    case 'perps':
-      return safety + setup + follow + weekly + close + log;
-    case 'dex':
-    case 'bridge':
-    case 'rwa':
-      return safety + setup + follow + weekly + log;
-    case 'launchpad':
-    case 'other':
-      return safety + setup + log;
-    case 'yield':
-    case 'staking':
-    case 'basis':
-    case 'prediction':
-    case 'insurance':
-      return safety + setup + follow + log;
-    default:
-      return assertNever(play);
-  }
+  const preflight = Math.max(5, Math.round(setup / 3));
+  const verify = Math.floor(preflight / 2);
+  const shared = Math.floor(setup / 3);
+  const separateFollow = play !== 'launchpad' && play !== 'other';
+  const separateClose = play === 'lending' || play === 'perps';
+  const review = ['lending', 'perps', 'dex', 'bridge', 'rwa'].includes(play) ? reviewMinutes(hold, tvl) : 0;
+  return {
+    safety: preflight - verify, verify,
+    open: setup - (separateFollow ? 0 : shared) - (separateClose ? 0 : shared),
+    follow: separateFollow ? Math.max(8, Math.round(setup * 0.6)) : shared,
+    hold: 0, mid: 0, weekly: (review + 1) * weeksOf(hold),
+    close: separateClose ? Math.max(8, Math.round(setup * 0.5)) : shared,
+    exit: 0, log: 5,
+  };
 }
 
 interface FarmContext {
@@ -734,13 +745,9 @@ interface FarmContext {
   tvl: number;
   capital: number;
   hold: number;
-  weeks: number;
-  setupMin: number;
-  reviewMin: number;
-  age: number | null;
+  active: Record<FarmRole, number>;
   gasUsd: number;
   gasText: string;
-  reviewGasText: string;
   verb: string;
 }
 
@@ -772,10 +779,11 @@ function actionVerb(play: Playbook): string {
 }
 
 function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
-  const { name, chain, capital, gasText, setupMin, tvl } = ctx;
+  const { name, chain, capital, gasText, tvl } = ctx;
+  const setupMin = ctx.active.open;
   const note = chainNote(ctx.chains);
   const sized = `TVL on record is ${formatCompact(tvl)}, so this ${ctx.verb} uses ${dollars(capital)} and about ${setupMin} minutes on ${chain}.`;
-  const followMin = Math.max(8, Math.round(setupMin * 0.6));
+  const followMin = ctx.active.follow;
   switch (play) {
     case 'lending': {
       const borrow = Math.max(10, Math.round(capital * 0.15));
@@ -841,7 +849,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Leave that ${name} deposit on ${chain} as one vault. Do not deposit the shares into a second protocol during the ${ctx.hold}-day hold.`,
           '$0',
-          `${Math.max(5, Math.round(followMin / 2))} minutes to confirm the share balance`,
+          `${followMin} minutes to confirm the share balance`,
         ),
       ];
     case 'rwa':
@@ -849,12 +857,12 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `If ${name} asks for an identity check, finish it with the issuer before you mint. ${sized}`,
           '$0 on-chain for the check',
-          ctx.hold >= 30 ? '1 to 3 days if the issuer asks, otherwise 15 minutes' : '15 minutes if no check is waiting',
+          `${setupMin} active minutes; allow up to 3 days for issuer review`,
         ),
         piece(
           `Mint ${dollars(capital)} of the ${name} claim on ${chain} and leave it in this wallet.${note}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes after the check`,
+          `${followMin} minutes after the check`,
         ),
       ];
     case 'staking':
@@ -867,7 +875,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Match the ${name} receipt on ${chain} to the stake, minus the gas just paid. If it does not match, unwind.`,
           '$0 to read the balance',
-          `${Math.max(5, Math.round(followMin / 2))} minutes`,
+          `${followMin} minutes`,
         ),
       ];
     case 'bridge':
@@ -875,7 +883,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Bridge ${dollars(capital)} of stablecoin through ${name} to ${chain}, then bridge the same amount back. Use only the page ${name} publishes. ${sized}`,
           `${dollars(capital)} of capital and ${gasPhrase(ctx.gasUsd * 2, chain)} for the two bridge transactions`,
-          `${setupMin + 10} minutes`,
+          `${setupMin} active minutes, plus bridge settlement`,
         ),
         piece(
           `On ${chain}, use the bridged ${name} balance in one swap or deposit the app itself offers, then stop.`,
@@ -988,22 +996,23 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
   const txs = gasTxCount(play);
   const hold = holdDays(age);
   const weeks = weeksOf(hold);
-  const setupMin = setupMinutes(p.tvl_usd, hold);
-  const reviewMin = reviewMinutes(hold, p.tvl_usd);
-  const reviewGas = round2(gasUsd * weeks);
-  const gasTotal = round2(gasUsd * txs + reviewGas);
+  const active = activeMinutes(play, p.tvl_usd, hold);
+  const reviewMin = active.weekly / weeks;
+  // The reserve includes the close and, for an LP, its optional rebalance. Show each once.
+  const reviewGas = round2(gasUsd * (weeks - 1 - (play === 'dex' ? 1 : 0)));
+  const gasTotal = round2(gasUsd * (txs + weeks));
   const minDeposit = Math.max(50, Math.ceil(gasTotal / 0.02 / 10) * 10);
   const modelCapital = Math.max(capitalUsd(p.tvl_usd), minDeposit);
   const shown = stepCapital ?? modelCapital;
   const rate = feeRate(play);
   const fee = round2(modelCapital * rate);
-  const charge = round2((modelCapital * CAPITAL_APR * hold) / 365);
+  const charge = round2((modelCapital * CAPITAL_APR * hold) / DAYS_PER_YEAR);
   const allIn = round2(gasTotal + fee + charge);
   const net = round2(-allIn);
   const perHour = round2(net / (hold * 24));
   const breakeven = round6(allIn / modelCapital);
   const gasText = gasPhrase(gasUsd, chain);
-  const reviewGasText = reviewGas < 0.1 ? `under $0.10 of gas on ${chain}` : gasPhrase(reviewGas, chain);
+  const reviewGasText = reviewGas > 0 ? `${gasPhrase(reviewGas, chain)} reserved across reviews` : '$0 for read-only reviews';
   const verb = actionVerb(play);
   const ctx: FarmContext = {
     name: p.name,
@@ -1013,42 +1022,33 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
     tvl: p.tvl_usd,
     capital: shown,
     hold,
-    weeks,
-    setupMin,
-    reviewMin,
-    age,
+    active,
     gasUsd,
     gasText,
-    reviewGasText,
     verb,
   };
-  const weekly =
+  const weekly = piece(
     play === 'lending'
-      ? piece(
-          `Each week for ${weeks} weeks, read the health factor of the ${p.name} supply on ${chain}. Repay or add to the supply if it is under 2.0.`,
-          `${reviewGasText} across those checks if you send a transaction, otherwise $0`,
-          `${reviewMin} minutes a week for ${weeks} weeks`,
-        )
-      : piece(
-          `Each week for ${weeks} weeks, confirm the ${verb} on ${p.name} (${chain}) is still open and the balance moved only by fees the app shows.`,
-          `${reviewGasText} across those checks if you send a transaction, otherwise $0`,
-          `${reviewMin} minutes a week for ${weeks} weeks`,
-        );
+      ? `Each week for ${weeks} weeks, read the health factor of the ${p.name} supply on ${chain}. Repay or add to the supply if it is under 2.0.`
+      : `Each week for ${weeks} weeks, confirm the ${verb} on ${p.name} (${chain}) is still open and the balance moved only by fees the app shows.`,
+    reviewGasText,
+    `${reviewMin} ${reviewMin === 1 ? 'minute' : 'minutes'} a week for ${weeks} weeks`,
+  );
   const safety = piece(
     `Use a fresh wallet for the ${p.name} ${verb} on ${chain}. Open the app from the protocol's own site, ignore links in replies, and never pay anyone to claim.`,
     '$0',
-    `${Math.max(5, Math.round(setupMin / 3))} minutes`,
+    `${active.safety} minutes`,
   );
   const actions = actionSteps(play, ctx);
   const holdStep = piece(
     `${ageClause(age, hold)} Leave the ${dollars(shown)} ${verb} on ${p.name} (${chain}) in place for that whole window.`,
-    `the ${dollars(shown)} stays in the position`,
+    `${dollars(shown)} held; $${round2(shown * rate).toFixed(2)} fees + $${round2(shown * CAPITAL_APR * hold / DAYS_PER_YEAR).toFixed(2)} T-bill`,
     `${hold} days`,
   );
   const logStep = piece(
     `Log the wallet, the open date, the ${dollars(shown)} ${verb} on ${chain}, and every hash. Over ${hold} days that is about ${txs + weeks} entries. Withdraw only from a page ${p.name} itself links, and pay nothing to claim.`,
     '$0',
-    `${5 + weeks} minutes across the ${hold}-day log`,
+    `${active.log} minutes to finish the log; weekly entries included in reviews`,
   );
   const structured = shapeSteps(play, [safety, actions[0]!, actions[1]!, holdStep, weekly, logStep], ctx);
   const gasLabel = gasTotal < 0.1 ? 'under $0.10 gas' : gasTotal >= 10 || Number.isInteger(gasTotal) ? `~${dollars(gasTotal)} gas` : `~$${gasTotal.toFixed(2)} gas`;
@@ -1071,7 +1071,7 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
     per_hour_usd: perHour,
     breakeven,
     min_deposit_usd: minDeposit,
-    work_minutes: workMinutes(play, p.tvl_usd, hold),
+    work_minutes: Object.values(active).reduce((sum, minutes) => sum + minutes, 0),
   };
   return { plan, structured };
 }
@@ -1104,7 +1104,7 @@ function shapeSteps(play: Playbook, steps: readonly Piece[], ctx: FarmContext): 
     piece(
       `Open ${ctx.name} from the protocol's own domain on ${ctx.chain} and check the contract address against the page it publishes. Do not approve a token or sign a message from a link in a reply.`,
       '$0',
-      '5 minutes',
+      `${ctx.active.verify} minutes`,
     ),
     'Day 0',
   );
@@ -1116,24 +1116,24 @@ function shapeSteps(play: Playbook, steps: readonly Piece[], ctx: FarmContext): 
     piece(
       `Halfway through the ${ctx.hold}-day hold, re-read the ${ctx.name} position on ${ctx.chain}: balance, fees and the health of the pool. Change nothing unless a number the app shows has moved against you.`,
       '$0',
-      `${Math.max(5, Math.round(ctx.reviewMin / 2))} minutes`,
+      'included in the nearest weekly review',
     ),
     `Day ${mid}`,
   );
   const weekly = roleOf('weekly', weeklyPart!, `Days 7–${ctx.hold}, weekly`);
   const close = roleOf(
     'close',
-    piece(closeText(play, ctx), ctx.gasText, `${Math.max(8, Math.round(ctx.setupMin * 0.5))} minutes`),
+    piece(closeText(play, ctx), ctx.gasText, `${ctx.active.close} minutes`),
     `Day ${ctx.hold}`,
   );
   const exit = roleOf(
     'exit',
     piece(
-      `Exit rule: ${exitClause(ctx.tvl).trim()} Check the trigger once a day and on the close date, and leave early if it prints.`,
+      `Exit rule: ${exitClause(ctx.tvl).trim()} Check at each scheduled review and before closing. Leave early if the trigger prints.`,
       '$0 to check, the close transaction costs the gas already named',
-      '2 minutes a check',
+      'included in reviews and close',
     ),
-    `Day ${ctx.hold}`,
+    `Days 0–${ctx.hold}`,
   );
   const log = roleOf('log', logPart!, `Day ${ctx.hold}`);
   return [safety, verify, open, follow, hold, midStep, weekly, close, exit, log];
@@ -1289,11 +1289,11 @@ function riskFlags(p: SnapshotProtocol, age: number | null, stats: MultipleStats
   else if (age !== null && age >= 1095) flags.push(`Listed ${age} days ago, past three years.`);
   if (p.chains.length <= 1) flags.push('Deployed on one chain in this snapshot.');
   if (stats.sample < MIN_CATEGORY_SAMPLE) {
-    flags.push(`Category has ${stats.sample} traded comparables. Odds for a thin category shrink toward the coarser cells.`);
+    flags.push(`Category has ${stats.sample} traded comparables. The value anchor uses the full traded sample.`);
   }
   if (stats.token_share < 0.25) {
     const pct = Math.round(stats.token_share * 100);
-    flags.push(`Only ${pct}% of ${stats.category} protocols record a token (${stats.token_with} of ${stats.token_total}). Launch odds use that rate.`);
+    flags.push(`${pct}% of ${stats.category} protocols in the snapshot record a token (${stats.token_with} of ${stats.token_total}).`);
   }
   return flags;
 }
@@ -1302,45 +1302,34 @@ function clampValue(n: number): number {
   if (!Number.isFinite(n)) return 1;
   const r = Math.round(n);
   if (r < 1) return 1;
-  if (r > 1e14) return 1e14;
+  if (r > SETTINGS.max_value_usd) return SETTINGS.max_value_usd;
   return r;
 }
 
 export function buildLedger(snapshot: Snapshot, boardSlugs: ReadonlySet<string>): LedgerSegment[] {
-  const keys = ['Ranked', 'Records a token', 'CEX', 'Bridge', 'Liquid staking', 'Wrapper', 'Wrapped or versioned', 'Other'] as const;
-  const counts = new Map<string, number>(keys.map((key) => [key, 0]));
-  for (const p of snapshot.protocols) {
-    if (boardSlugs.has(p.slug)) {
-      counts.set('Ranked', (counts.get('Ranked') ?? 0) + 1);
-      continue;
-    }
-    if (!isPreToken(p)) {
-      counts.set('Records a token', (counts.get('Records a token') ?? 0) + 1);
-      continue;
-    }
-    const category = p.category;
-    let reason = 'Other';
-    if (category === 'CEX') reason = 'CEX';
-    else if (category === 'Bridge' || category === 'Canonical Bridge' || category === 'Cross Chain Bridge') reason = 'Bridge';
-    else if (category === 'Liquid Staking' || category === 'Liquid Restaking') reason = 'Liquid staking';
-    else if (category === 'Stablecoin Wrapper') reason = 'Wrapper';
-    else if (isWrappedName(p.name)) reason = 'Wrapped or versioned';
-    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  const watch = new Set(snapshot.watchlist);
+  const segments = new Map<string, LedgerSegment>();
+  function register(group: LedgerSegment['group'], labels: string[]) {
+    for (const label of labels) segments.set(label, { group, label, count: 0 });
   }
-  return keys.map((label) => ({ label, count: counts.get(label) ?? 0 })).filter((seg) => seg.count > 0);
+  register('ranked', ['Ranked watchlist', 'Ranked early/off-list']);
+  register('token', ['Traded comps', 'Token recorded, no usable cap']);
+  register('aside', [...EXCLUDED_CATEGORIES, ...NAME_RULES.map(([label]) => label)]);
+  for (const p of snapshot.protocols) {
+    let label: string | null;
+    if (!isPreToken(p)) label = isComparable(p) ? 'Traded comps' : 'Token recorded, no usable cap';
+    else if (boardSlugs.has(p.slug)) label = watch.has(p.slug) ? 'Ranked watchlist' : 'Ranked early/off-list';
+    else label = setAsideReason(p);
+    if (label === null) throw new Error(`token radar: unaccounted protocol ${p.slug}`);
+    segments.get(label)!.count += 1;
+  }
+  return [...segments.values()];
 }
 
 function bySlug(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
   return 0;
-}
-
-function mix32(n: number): number {
-  let x = n >>> 0;
-  x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
-  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
-  return (x ^ (x >>> 16)) >>> 0;
 }
 
 export function buildBoard(snapshot: Snapshot): BoardRow[] {
@@ -1372,7 +1361,7 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
   const seen = new Set<string>();
   for (const slug of snapshot.watchlist) {
     const p = snapshot.protocols.find((row) => row.slug === slug);
-    if (p === undefined || seen.has(p.slug)) continue;
+    if (p === undefined || !isPreToken(p) || seen.has(p.slug)) continue;
     chosen.push(p);
     seen.add(p.slug);
   }
@@ -1428,10 +1417,10 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
   const residuals = held.evidence.residuals;
   const samples = scored.map(() => [] as number[]);
   if (residuals.length > 0) {
-    const draws = 80;
-    for (let b = 0; b < draws; b += 1) {
-      const vals = scored.map((s, i) => {
-        const draw = residuals[mix32(b * 100003 + i * 97) % residuals.length]!;
+    const next = mulberry32(SETTINGS.rank_range.seed);
+    for (let b = 0; b < SETTINGS.rank_range.draws; b += 1) {
+      const vals = scored.map((s) => {
+        const draw = residuals[Math.floor(next() * residuals.length)]!;
         return clampValue(Math.exp(s.log + draw) * s.carry * s.odds.p);
       });
       const order = vals.map((_, i) => i).sort((i, j) => vals[j]! - vals[i]! || bySlug(scored[i]!.p.slug, scored[j]!.p.slug));
@@ -1440,8 +1429,8 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
   }
   scored.forEach((s, i) => {
     const sample = samples[i]!.slice().sort((a, b) => a - b);
-    s.rankLo = sample.length === 0 ? 1 : Math.round(percentile(sample, 0.25));
-    s.rankHi = sample.length === 0 ? 1 : Math.round(percentile(sample, 0.75));
+    s.rankLo = sample.length === 0 ? 1 : Math.round(percentile(sample, MIDDLE_HALF.low));
+    s.rankHi = sample.length === 0 ? 1 : Math.round(percentile(sample, MIDDLE_HALF.high));
   });
   scored.sort((a, b) => b.implied - a.implied || bySlug(a.p.slug, b.p.slug));
   return scored.map((s, i) => ({
@@ -1484,6 +1473,7 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
     work_minutes: s.farm.work_minutes,
     drop_usd: s.money.drop_usd,
     p_token: s.odds.p,
+    odds_in_fit: isOddsEligible(s.p),
     odds_tier: s.odds.tier,
     odds_level: s.odds.level,
     expected_value_usd: s.implied,
@@ -1550,22 +1540,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const watchOnBoard = snapshot.watchlist.filter((slug) => onBoard.has(slug)).length;
   const early = board.filter((row) => !row.watchlist).length;
   const giants = snapshot.protocols
-    .filter((p) => !onBoard.has(p.slug))
+    .filter((p) => isPreToken(p) && !onBoard.has(p.slug))
     .slice()
     .sort((a, b) => b.tvl_usd - a.tvl_usd || bySlug(a.slug, b.slug))
     .slice(0, 5)
     .map((p) => ({ slug: p.slug, name: p.name, tvl_usd: p.tvl_usd }));
   const global = buildGlobalMultiple(snapshot.protocols);
   const ledger = buildLedger(snapshot, onBoard);
-  const ledgerSum = ledger.reduce((sum, seg) => sum + seg.count, 0);
-  if (ledgerSum !== snapshot.protocols.length) {
-    throw new Error(`token radar: ledger sums to ${ledgerSum}, snapshot has ${snapshot.protocols.length}`);
-  }
-  const count = (label: string): number => ledger.find((seg) => seg.label === label)?.count ?? 0;
   const named = giants.map((g) => `${g.name} (${formatCompact(g.tvl_usd)} TVL)`).join(', ');
-  const separation_text =
-    `Every watchlist slug is ranked. Set aside ${count('CEX')} CEX, ${count('Bridge')} Bridge, ${count('Liquid staking')} Liquid staking, ${count('Wrapper')} Wrapper and ${count('Wrapped or versioned')} Wrapped or versioned.` +
-    (named.length > 0 ? ` Largest set aside: ${named}.` : '');
+  const separation_text = named ? `Largest set aside by TVL: ${named}.` : '';
   const median7 = medianChange(snapshot.protocols.map((row) => row.change_7d));
   const verdicts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
   for (const row of board) {
@@ -1574,6 +1557,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     if (again !== row.implied_value_usd) throw new Error(`token radar: ${row.slug} figure does not match implied value`);
   }
   const radar: RadarData = {
+    settings: SETTINGS,
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
@@ -1589,6 +1573,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       board: board.length,
       watchlist: snapshot.watchlist.length,
       watchlist_on_board: watchOnBoard,
+      watchlist_in_fit: board.filter((row) => row.watchlist && row.odds_in_fit).length,
       early,
     },
     global_multiple: global,
@@ -1641,10 +1626,10 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (!Number.isSafeInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > 1e14) {
       return `${row.slug} implied value ${row.implied_value_usd}`;
     }
-    if (row.farm_steps.length < 8 || row.farm_steps.length > 10) return `${row.slug} has ${row.farm_steps.length} farm steps`;
+    if (row.farm_steps.length !== SETTINGS.plan_steps) return `${row.slug} has ${row.farm_steps.length} farm steps`;
     for (const text of row.farm_steps) {
       const trimmed = text.trim();
-      if (trimmed.length < 20 || trimmed.length > 600) return `${row.slug} farm step length ${trimmed.length}`;
+      if (trimmed.length < SETTINGS.min_step_chars || trimmed.length > SETTINGS.max_step_chars) return `${row.slug} farm step length ${trimmed.length}`;
     }
   }
   return null;

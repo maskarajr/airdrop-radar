@@ -44,6 +44,8 @@ const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const { board, radar } = buildRadar(snapshot);
+const accounted = radar.ledger.reduce((sum, segment) => sum + segment.count, 0);
+if (accounted !== snapshot.protocols.length) throw new Error(`token radar: ledger accounts for ${accounted} of ${snapshot.protocols.length} protocols`);
 // The page opens on radar.default_deposit_usd. Ranks and implied values stay the model's.
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
@@ -89,8 +91,8 @@ for (const name of shots) {
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }), { mode: 0o644 });
 
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+  `token radar: ${accounted}/${snapshot.protocols.length} accounted for; ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early/off-list), ${radar.live_size} traded comps\n` +
     `token radar: default view $${radar.default_deposit_usd} FARM ${radar.view_verdicts.FARM} MARGINAL ${radar.view_verdicts.MARGINAL} SKIP ${radar.view_verdicts.SKIP}\n` +
-    `token radar: odds ${radar.odds.model}, even/odd Brier ${radar.odds.brier.toFixed(3)} vs ${radar.odds.base_brier.toFixed(3)} base, five-fold ${radar.odds.fold_brier.toFixed(3)}; plans run ${board[0]?.farm_steps.length ?? 0} steps\n` +
+    `token radar: ${radar.counts.watchlist_in_fit}/${radar.counts.watchlist} watchlist inside the odds fit; ${radar.odds.model}, even/odd Brier ${radar.odds.brier.toFixed(3)} vs ${radar.odds.base_brier.toFixed(3)} base, five-fold ${radar.odds.fold_brier.toFixed(3)}; plans run ${board[0]?.farm_steps.length ?? 0} steps\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${jpgs.length} jpegs) and ${join(out, 'dossier.json')}\n`,
 );

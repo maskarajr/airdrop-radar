@@ -50,6 +50,13 @@ export async function applyState(name, evalJs, delay) {
   await delay(100);
 }
 
+function stepCheck(d, text) {
+  const lengths = d.rows.flatMap((row) => row.farm_steps.map((step) => step.trim().length));
+  const count = d.settings.plan_steps;
+  return d.rows.every((row) => row.farm_steps.length === count) && Math.min(...lengths) >= 20 && Math.max(...lengths) <= 600 &&
+    text.includes('Board steps ' + count + ' · ' + Math.min(...lengths) + '–' + Math.max(...lengths) + ' characters');
+}
+
 export const boardAssert = `(() => {
   var d = window.RADAR;
   var have = {};
@@ -61,12 +68,31 @@ export const boardAssert = `(() => {
   var ev = d.evidence;
   var aside = 0;
   d.ledger.forEach(function (seg) {
-    if (seg.label !== 'Ranked' && seg.label !== 'Records a token') aside += seg.count;
+    if (seg.group === 'aside') aside += seg.count;
   });
   var all = document.querySelector('[data-verdict=""]');
   var rows = document.querySelectorAll('table.board tbody tr.row').length;
   var sorted = document.querySelector('th.sorted .th-sort');
   var chip = document.querySelector('.asof .chip');
+  var cells = document.querySelector('table.board tbody tr.row').cells;
+  var first = d.rows[0];
+  var caption = document.querySelector('.farmcap').innerText;
+  var tally = d.view_verdicts;
+  var pills = Array.from(document.querySelectorAll('table.board .verdict .pill'), p => p.textContent);
+  var defaultView = cells[1].firstElementChild.textContent === String(first.rank) && cells[2].querySelector('button').textContent === first.name &&
+    caption.startsWith('#' + first.rank + ' ' + first.name + ' · ' + cells[10].firstElementChild.textContent + ' implied.') &&
+    caption.includes('Default $' + d.default_deposit_usd / 1000 + 'k / ' + Number((d.settings.default_share * 100).toFixed(2)) + '%') &&
+    Object.keys(tally).every(v => pills.filter(p => p === v).length === tally[v] && document.querySelector('[data-verdict="' + v + '"]').textContent === v + ' ' + tally[v] && caption.includes(tally[v] + ' ' + v));
+  var models = ev.odds_terms.filter(t => t.kind !== 'logistic' || t.shipped);
+  var oddsRows = Array.from(document.querySelectorAll('.cover-evidence .odds-tests tbody tr'));
+  var tableMatches = oddsRows.length === models.length && models.every((term, i) => {
+    var cells = oddsRows[i].cells;
+    return ['brier', 'auc', 'fold_brier', 'fold_auc'].every((key, j) => cells[j + 2].textContent === term[key].toFixed(3));
+  });
+  var boot = ev.odds_bootstrap;
+  var signs = Array.from(document.querySelectorAll('.signs dd'));
+  var signsMatch = !boot ? signs.length === 0 : boot.refits === 100 && signs.length === ev.odds_model.beta.length &&
+    boot.terms.every((term, i) => term.sign === Math.sign(ev.odds_model.beta[i]) && signs[i].textContent === Number((term.share * 100).toFixed(2)) + '%');
   return {
     dep: document.querySelector('[data-dep="10000"]') && document.querySelector('[data-dep="10000"]').getAttribute('aria-pressed') === 'true',
     share: document.querySelector('[data-share="0.07"]') && document.querySelector('[data-share="0.07"]').getAttribute('aria-pressed') === 'true',
@@ -74,15 +100,16 @@ export const boardAssert = `(() => {
     rank: !!(sorted && sorted.textContent.indexOf('Rank') === 0),
     chip: !!(chip && chip.textContent === 'Set aside ' + aside),
     rows: rows,
-    rowMatch: rows === d.rows.length && rows >= 100,
+    rowMatch: rows === d.rows.length && rows >= 100 && defaultView,
     heldout: text.indexOf(times(ev.heldout.loo_median)) >= 0 && text.indexOf(times(ev.flat.median) + ' flat') >= 0,
-    brier: text.indexOf(d.odds.brier.toFixed(3)) >= 0 && text.indexOf(d.odds.base_brier.toFixed(3)) >= 0,
+    brier: tableMatches && signsMatch && text.indexOf(d.odds.brier.toFixed(3)) >= 0 && text.indexOf(d.odds.base_brier.toFixed(3)) >= 0,
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
     watch: text.indexOf('Watchlist ' + watch + '/' + d.watchlist.length) >= 0,
-    steps: text.indexOf('Steps 8–10, 20–600 characters') >= 0,
-    ledger: text.indexOf('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
-    recomputed: text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0
+    steps: (${stepCheck.toString()})(d, text),
+    ledger: text.includes('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) &&
+      document.querySelector('.accounting').innerText === d.ledger.map(seg => seg.count + ' ' + seg.label).join(' + ') + ' = ' + d.counts.protocols + ' protocols',
+    recomputed: !document.querySelector('.ticks .bad') && text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0
   };
 })()`;
 
@@ -115,7 +142,7 @@ export const filterAssert = `(() => {
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
     watch: text.indexOf('Watchlist ' + watch + '/' + d.watchlist.length) >= 0,
-    steps: text.indexOf('Steps 8–10, 20–600 characters') >= 0,
+    steps: (${stepCheck.toString()})(d, text),
     ledger: text.indexOf('Ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
     recomputed: text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0,
     tight: text.indexOf('All ' + d.counts.protocols + ' protocols') < 0
