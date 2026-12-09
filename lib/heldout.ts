@@ -87,8 +87,11 @@ export interface Evidence {
   heldout: { loo_median: number; loo_mean: number; walk_median: number; walk_mean: number };
   /** Slope fixed at 1: market cap moves one-for-one with TVL. */
   flat: { median: number; mean: number };
+  /** Fixed TVL multiple, evaluated on the same left-out market caps without fitting. */
+  house: { multiple: number; median: number };
   /** Share of left-out tokens whose log miss falls inside the training p25–p75 band. */
   band_coverage: number;
+  coverage_bands: { low: number; high: number; measured: number }[];
   terms: TermRow[];
   kept: string[];
   dropped: string[];
@@ -460,8 +463,8 @@ function flatLoo(obs: Obs[]): { median: number; mean: number } {
   return { median: miss.median, mean: miss.mean };
 }
 
-function bandCoverage(obs: Obs[], spec: Spec): number {
-  let hit = 0;
+function bandCoverage(obs: Obs[], spec: Spec): Evidence['coverage_bands'] {
+  const bands = [{ low: 0.25, high: 0.75, hits: 0 }, { low: 0.10, high: 0.90, hits: 0 }];
   for (let i = 0; i < obs.length; i += 1) {
     const train = obs.slice(0, i).concat(obs.slice(i + 1));
     const fit = fitBeta(train, spec);
@@ -469,12 +472,12 @@ function bandCoverage(obs: Obs[], spec: Spec): number {
     const resid: number[] = [];
     for (const o of train) resid.push(o.y - predictLn(o, fit, spec));
     resid.sort((a, b) => a - b);
-    const lo = percentile(resid, 0.25);
-    const hi = percentile(resid, 0.75);
     const err = obs[i]!.y - predictLn(obs[i]!, fit, spec);
-    if (err >= lo && err <= hi) hit += 1;
+    for (const band of bands) {
+      if (err >= percentile(resid, band.low) && err <= percentile(resid, band.high)) band.hits += 1;
+    }
   }
-  return round4(hit / obs.length);
+  return bands.map(({ low, high, hits }) => ({ low, high, measured: round4(hits / obs.length) }));
 }
 
 interface Counts {
@@ -688,6 +691,8 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
   const residualP25 = percentile(residuals, 0.25);
   const residualP75 = percentile(residuals, 0.75);
   const flat = flatLoo(obs);
+  const houseMultiple = 0.25;
+  const houseMiss = missOf(obs.map((o) => factorMiss(o.tvl * houseMultiple, o.mcap)));
   const coverage = bandCoverage(obs, spec);
 
   const evidence: Evidence = {
@@ -726,7 +731,9 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     scatter: obs.map((o) => ({ slug: o.slug, tvl: o.tvl, mcap: o.mcap })),
     kind: fullFit === null ? 'category-median' : 'ols',
     flat: { median: flat.median, mean: flat.mean },
-    band_coverage: coverage,
+    house: { multiple: houseMultiple, median: houseMiss.median },
+    band_coverage: coverage[0]!.measured,
+    coverage_bands: coverage,
     odds_terms: [],
     odds_cells: [],
     odds_base: 0,

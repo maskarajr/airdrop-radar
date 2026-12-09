@@ -233,6 +233,7 @@ export interface Comparable {
 export interface LedgerSegment {
   label: string;
   count: number;
+  members?: Pick<SnapshotProtocol, 'slug' | 'name' | 'tvl_usd'>[];
 }
 
 export type VerdictTally = { FARM: number; MARGINAL: number; SKIP: number };
@@ -1291,14 +1292,14 @@ function clampValue(n: number): number {
 
 export function buildLedger(snapshot: Snapshot, boardSlugs: ReadonlySet<string>): LedgerSegment[] {
   const keys = ['Ranked', 'Records a token', 'CEX', 'Bridge', 'Liquid staking', 'Wrapper', 'Wrapped or versioned', 'Other'] as const;
-  const counts = new Map<string, number>(keys.map((key) => [key, 0]));
+  const groups = new Map<string, LedgerSegment>(keys.map((label) => [label, { label, count: 0 }]));
   for (const p of snapshot.protocols) {
     if (boardSlugs.has(p.slug)) {
-      counts.set('Ranked', (counts.get('Ranked') ?? 0) + 1);
+      groups.get('Ranked')!.count += 1;
       continue;
     }
     if (!isPreToken(p)) {
-      counts.set('Records a token', (counts.get('Records a token') ?? 0) + 1);
+      groups.get('Records a token')!.count += 1;
       continue;
     }
     const category = p.category;
@@ -1308,9 +1309,13 @@ export function buildLedger(snapshot: Snapshot, boardSlugs: ReadonlySet<string>)
     else if (category === 'Liquid Staking' || category === 'Liquid Restaking') reason = 'Liquid staking';
     else if (category === 'Stablecoin Wrapper') reason = 'Wrapper';
     else if (isWrappedName(p.name)) reason = 'Wrapped or versioned';
-    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+    const group = groups.get(reason)!;
+    group.count += 1;
+    if (reason !== 'Other') {
+      (group.members ??= []).push({ slug: p.slug, name: p.name, tvl_usd: p.tvl_usd });
+    }
   }
-  return keys.map((label) => ({ label, count: counts.get(label) ?? 0 })).filter((seg) => seg.count > 0);
+  return [...groups.values()].filter((seg) => seg.count > 0);
 }
 
 function bySlug(a: string, b: string): number {

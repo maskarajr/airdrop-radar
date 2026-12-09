@@ -6,7 +6,7 @@
   var DEFAULT_DEP = DATA.default_deposit_usd || 10000;
   var DEFAULT_SHARE = 0.07;
   function fresh() {
-    return { q: '', category: '', verdict: 'FARM', deposit: String(DEFAULT_DEP), share: DEFAULT_SHARE, open: {}, watch: false, sort: { key: 'rank', dir: 1 }, compare: [] };
+    return { q: '', category: '', verdict: '', deposit: String(DEFAULT_DEP), share: DEFAULT_SHARE, open: {}, watch: false, sort: { key: 'rank', dir: 1 }, compare: [] };
   }
   var state = fresh();
   function resetView() { state = fresh(); render(); }
@@ -59,6 +59,90 @@
     });
     (kids || []).forEach(function (kid) { if (kid) node.append(kid); });
     return node;
+  }
+
+  var asideGroups = DATA.ledger.filter(function (seg) { return seg.label !== 'Ranked' && seg.label !== 'Records a token'; });
+  var largestAside = leadersByTvl(asideGroups, 6);
+  var largestNonCex = leadersByTvl(asideGroups.filter(function (seg) { return seg.label !== 'CEX'; }), 3);
+  var bands = DATA.evidence.coverage_bands;
+
+  function leadersByTvl(groups, limit) {
+    return groups.flatMap(function (seg) { return seg.members || []; }).sort(function (a, b) {
+      return b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+    }).slice(0, limit);
+  }
+
+  function bandName(band) {
+    return 'P' + Math.round(band.low * 100) + '–P' + Math.round(band.high * 100);
+  }
+
+  function wholePct(n) { return Math.round(n * 100) + '%'; }
+
+  function coverTable(title, note, headings, rows) {
+    return h('section', { class: 'proof' }, [
+      h('h2', { text: title }), h('p', { text: note }),
+      h('table', { 'aria-label': title }, [
+        h('thead', null, [h('tr', null, headings.map(function (label) { return h('th', { scope: 'col', text: label }); }))]),
+        h('tbody', null, rows.map(function (cells) {
+          return h('tr', null, cells.map(function (value) { return h('td', { text: value }); }));
+        })),
+      ]),
+    ]);
+  }
+
+  function coverPanels() {
+    var ev = DATA.evidence;
+    return h('div', { class: 'cover-panels' }, [
+      coverTable('Held-out market caps', ev.comparable_count + ' tokens, one left out per fit', ['Valuation', 'Median miss'], [
+        ['Radar log–log TVL fit', times(ev.heldout.loo_median)],
+        ['Flat ' + ev.house.multiple + '×TVL (house formula)', times(ev.house.median)],
+      ]),
+      coverTable('Range honesty', 'Coverage on left-out tokens', ['Band', 'Stated', 'Measured'], bands.map(function (band) {
+        return [bandName(band), wholePct(band.high - band.low), wholePct(band.measured)];
+      })),
+      h('section', { class: 'proof exclusions' }, [
+        h('h2', { text: 'Never ranked: ' + setAsideCount() + ' set aside' }),
+        h('p', { text: 'Largest by TVL' }),
+        h('ul', null, largestAside.map(function (p) {
+          return h('li', null, [p.name, h('span', { text: money(p.tvl_usd) })]);
+        })),
+        h('p', { text: 'Traded, custodial or wrapped assets rarely launch a new token; ranking them first points farmers to the wrong targets.' }),
+      ]),
+    ]);
+  }
+
+  function accounting(compact) {
+    var ev = DATA.evidence;
+    var equation = ledgerTotal() + ' protocols = ' + ledgerCount('Ranked') + ' ranked + ' + ledgerCount('Records a token') + ' live-token + ' + setAsideCount() + ' set aside';
+    var parts = asideGroups.map(function (seg) { return seg.count + ' ' + seg.label; }).join(' · ');
+    var summary = '';
+    if (compact) {
+      var rates = bands.map(function (band) { return wholePct(band.high - band.low) + '→' + wholePct(band.measured); });
+      var first = largestAside[0];
+      summary = 'Median miss ' + times(ev.heldout.loo_median) + ' vs ' + times(ev.house.median) + ' house (' + ev.house.multiple + '×TVL) · Stated→measured ' + rates.join(', ') + ' · ';
+      if (first) summary += first.name + ' ' + money(first.tvl_usd) + ' aside · ';
+    }
+    return h('section', { class: 'accounting' }, [
+      h('div', { class: 'account-line' }, [
+        h('span', null, [summary, h('strong', { text: equation })]), h('span', { text: parts }),
+        compact && largestNonCex.length > 0 ? h('span', {
+          text: 'Largest non-CEX set-asides: ' + largestNonCex.map(function (p) { return p.name + ' ' + money(p.tvl_usd); }).join(' · '),
+        }) : null,
+      ]),
+      ledgerStack(),
+    ]);
+  }
+
+  function boardPage() {
+    var focused = state.sort.key === 'hour' && state.compare.length > 0;
+    var filtered = state.q.trim() || state.category || state.verdict || state.watch || state.compare.length || Object.keys(state.open).length || state.sort.key !== 'rank';
+    var ev = DATA.evidence;
+    var strip = 'Leave-one-out: ' + times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat (fitted TVL multiple) · Odds Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3) + ' base';
+    return h('div', { class: 'board-page' }, [
+      focused ? null : coverPanels(), accounting(focused),
+      h('p', { class: 'evidence-line', text: strip }), integrity(),
+      filtered ? null : farmNext(), board(),
+    ]);
   }
 
   function ageMove(age) {
@@ -198,25 +282,13 @@
     return '';
   }
 
-  function separationText() {
-    return 'Every watchlist slug is ranked. Set aside ' + ledgerCount('CEX') + ' CEX, ' + ledgerCount('Bridge') + ' Bridge, ' + ledgerCount('Liquid staking') + ' Liquid staking, ' + ledgerCount('Wrapper') + ' Wrapper and ' + ledgerCount('Wrapped or versioned') + ' Wrapped or versioned.';
-  }
-
-  function separationLine() {
-    return h('p', { class: 'sep', text: separationText() });
-  }
-
   function ledgerCount(label) {
     for (var i = 0; i < DATA.ledger.length; i += 1) if (DATA.ledger[i].label === label) return DATA.ledger[i].count;
     return 0;
   }
 
   function setAsideCount() {
-    var n = 0;
-    DATA.ledger.forEach(function (seg) {
-      if (seg.label !== 'Ranked' && seg.label !== 'Records a token') n += seg.count;
-    });
-    return n;
+    return asideGroups.reduce(function (n, seg) { return n + seg.count; }, 0);
   }
 
   function header(open) {
@@ -269,30 +341,6 @@
     return t;
   }
 
-  function stats() {
-    var ev = DATA.evidence;
-    var odds = DATA.odds;
-    var items = [
-      ['lead', 'Held-out miss', times(ev.heldout.loo_median), 'vs ' + times(ev.flat.median) + ' flat'],
-      ['', 'Range honesty', Math.round(ev.band_coverage * 100) + '%', 'Left-out tokens inside p25–p75'],
-      ['', 'Odds Brier', odds.brier.toFixed(3), 'vs ' + odds.base_brier.toFixed(3) + ' base'],
-      ['', 'Set aside', String(setAsideCount()), 'Not ranked'],
-      ['', 'Worth farming', String(counted()), 'Net ≥ $25/h at $10k'],
-      ['', 'Watchlist', DATA.counts.watchlist_on_board + '/' + DATA.counts.watchlist, 'Every named slug is ranked'],
-    ];
-    return h('section', { class: 'stats' }, items.map(function (item) {
-      return h('div', { class: 'stat ' + item[0] }, [
-        h('span', { class: 'k', text: item[1] }),
-        h('span', { class: 'n', text: item[2] }),
-        h('span', { class: 's', text: item[3] }),
-      ]);
-    }));
-  }
-
-  function farmCaption() {
-    return h('p', { class: 'farmcap', text: 'FARM first: ' + counted() + ' of ' + DATA.rows.length + ' ranked rows pay >= $25/h at $10k. Rank is still by implied value.' });
-  }
-
   function formulaLine() {
     var e = DATA.evidence;
     var a = e.beta[0].toFixed(3);
@@ -302,40 +350,43 @@
     return h('p', { class: 'formula', text: 'launch = exp(' + a + ' + ' + b + '×(ln TVL − ' + c + ')) × (1 + clamp((7d − ' + m + ')/100, −25%, 25%)). implied = round(launch × P(years, 7-day band, TVL band, category)).' });
   }
 
-  function ledger(compact) {
-    var segs = DATA.ledger;
-    var total = 0;
-    segs.forEach(function (seg) { total += seg.count; });
-    if (compact) return h('p', { class: 'oneline', text: segs.map(function (seg) { return seg.label + ' ' + seg.count; }).join(' · ') });
+  function ledgerTotal() { return DATA.ledger.reduce(function (n, seg) { return n + seg.count; }, 0); }
+
+  function segmentColor(i) {
     var greys = ['#555555', '#707070', '#8a8a8a', '#3a3a3a', '#464646', '#626262'];
+    return DATA.ledger[i].label === 'Ranked' ? '#e0a15c' : greys[(i + greys.length - 1) % greys.length];
+  }
+
+  function ledgerStack() {
+    var total = ledgerTotal();
     var x = 0;
-    var rects = segs.map(function (seg, i) {
+    var rects = DATA.ledger.map(function (seg, i) {
       var w = (seg.count / total) * 1000;
-      var fill = seg.label === 'Ranked' ? '#e0a15c' : greys[(i + greys.length - 1) % greys.length];
-      var rect = se('rect', { x: x.toFixed(2), y: '0', width: Math.max(w, 0.4).toFixed(2), height: '14', fill: fill });
+      var rect = se('rect', { x: x, y: '0', width: w, height: '14', fill: segmentColor(i) });
       x += w;
       return rect;
     });
+    return se('svg', { class: 'stack', viewBox: '0 0 1000 14', preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Every protocol in the snapshot' }, rects);
+  }
+
+  function ledger() {
     return h('section', { class: 'ledger' }, [
-      h('h2', { text: 'All ' + total + ' protocols' }),
-      se('svg', { class: 'stack', viewBox: '0 0 1000 14', role: 'img', 'aria-label': 'Every protocol in the snapshot' }, rects),
-      h('ul', { class: 'legend' }, segs.map(function (seg, i) {
-        var fill = seg.label === 'Ranked' ? '#e0a15c' : greys[(i + greys.length - 1) % greys.length];
-        return h('li', null, [h('span', { class: 'swatch', style: 'background:' + fill }), seg.label + ' ' + seg.count]);
+      h('h2', { text: 'All ' + ledgerTotal() + ' protocols' }), ledgerStack(),
+      h('ul', { class: 'legend' }, DATA.ledger.map(function (seg, i) {
+        return h('li', null, [h('span', { class: 'swatch', style: 'background:' + segmentColor(i) }), seg.label + ' ' + seg.count]);
       })),
     ]);
   }
 
-  function termTable(compact) {
+  function termTable() {
     var ev = DATA.evidence;
-    if (compact) return h('p', { class: 'oneline', text: 'Log-log TVL kept ' + times(ev.heldout.loo_median) + ' loo · 7-day carry kept · flat tested, not kept ' + times(ev.flat.median) + ' · walk-forward tested, not kept ' + times(ev.heldout.walk_median) });
     var fit = h('table', null, [
       h('caption', { class: 'fn', text: 'impliedValue()' }),
       h('thead', null, [h('tr', null, [h('th', { text: 'Multiplier' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'Held-out' })])]),
       h('tbody', null, [
         h('tr', null, [h('td', { text: 'Log-log TVL' }), h('td', { text: 'kept' }), h('td', { class: 'num', text: times(ev.heldout.loo_median) + ' loo' })]),
         h('tr', null, [h('td', { text: '7-day carry' }), h('td', { text: 'kept' }), h('td', { class: 'num', text: '±25% vs median' })]),
-        h('tr', null, [h('td', { text: 'Flat multiple' }), h('td', { text: 'tested, not kept' }), h('td', { class: 'num', text: times(ev.flat.median) })]),
+        h('tr', null, [h('td', { text: 'Fitted TVL multiple' }), h('td', { text: 'tested, not kept' }), h('td', { class: 'num', text: times(ev.flat.median) })]),
         h('tr', null, [h('td', { text: 'Walk-forward fit' }), h('td', { text: 'tested, not kept' }), h('td', { class: 'num', text: times(ev.heldout.walk_median) })]),
       ]),
     ]);
@@ -413,9 +464,7 @@
         return h('button', { type: 'button', onclick: function () { go(item.row.slug); } }, [
           h('span', { class: 'name-btn', text: item.row.name }),
           pill('FARM'),
-          h('span', { class: 'muted', text: 'Net ' + money(item.econ.net) }),
-          h('span', { class: 'muted', text: money(item.econ.perHour) + '/hour' }),
-          h('span', { class: 'muted', text: planLine(item.row, DEFAULT_DEP) }),
+          h('span', { class: 'muted', text: 'Net ' + money(item.econ.net) + ' · ' + money(item.econ.perHour) + '/hour · ' + planLine(item.row, DEFAULT_DEP) }),
         ]);
       });
     return h('section', { class: 'next' }, [
@@ -550,7 +599,7 @@
     if (state.q.trim()) chips.push(h('button', { type: 'button', class: 'chip', text: 'Search ' + state.q.trim() + ' ×', onclick: function () { state.q = ''; render(); } }));
     if (state.watch) chips.push(h('button', { type: 'button', class: 'chip', text: 'Watchlist ×', onclick: function () { state.watch = false; render(); } }));
     if (state.category) chips.push(h('button', { type: 'button', class: 'chip', text: state.category + ' ×', onclick: function () { state.category = ''; render(); } }));
-    if (state.verdict && state.verdict !== 'FARM') chips.push(h('button', { type: 'button', class: 'chip', text: state.verdict + ' ×', onclick: function () { state.verdict = ''; render(); } }));
+    if (state.verdict) chips.push(h('button', { type: 'button', class: 'chip', text: state.verdict + ' ×', onclick: function () { state.verdict = ''; render(); } }));
     if (chips.length) chips.push(h('button', { type: 'button', class: 'chip', text: 'Clear', onclick: function () { state.q = ''; state.watch = false; state.category = ''; state.verdict = ''; render(); } }));
     return h('div', { class: 'controls' }, [
       h('button', { id: 'reset', text: 'Reset', onclick: resetView }),
@@ -685,7 +734,7 @@
           sortHead('No-token age', 'age', true),
           sortHead('Odds', 'odds', true),
           sortHead('If it launches', 'launch', true),
-          sortHead('Implied value', 'implied', true),
+          sortHead('Implied value\n' + bandName(bands[0]), 'implied', true),
           sortHead('Verdict', 'net', true),
           sortHead('Net/hour', 'hour', true),
           h('th', { text: 'Plan' }),
@@ -941,21 +990,7 @@
     if (row) page = detail(row);
     else if (hash === 'evidence') page = evidence();
     else if (hash === 'comps') page = comps();
-    else {
-      var focused = state.sort.key === 'hour' && state.compare.length;
-      var tight = !!(state.q.trim() || state.category || (state.verdict && state.verdict !== 'FARM') || state.watch || state.compare.length || Object.keys(state.open).length || state.sort.key !== 'rank');
-      var ev = DATA.evidence;
-      var audit = auditCounts();
-      var line = h('p', { class: 'evidence-line', text: times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat · Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3) + ' · Watchlist ' + audit.watch + '/' + DATA.watchlist.length + ' · ' + audit.recomputed + '/' + DATA.rows.length + ' recomputed' });
-      if (focused) {
-        page = h('div', null, [h('p', { class: 'evidence-line', text: line.textContent + ' · ' + separationText() + ' · Ranks 1–' + DATA.rows.length + ' · Values never rise · Steps 4–8, 20–600 characters · Ledger ' + DATA.counts.protocols + '/' + DATA.counts.protocols }), board()]);
-      } else {
-        var head = [stats(), line, separationLine(), integrity()];
-        page = tight
-          ? h('div', null, head.concat([board()]))
-          : h('div', null, head.concat([termTable(true), ledger(true), farmCaption(), farmNext(), board()]));
-      }
-    }
+    else page = boardPage();
     var y = window.scrollY;
     var focusedTop = !detailSlug() && currentHash() !== 'evidence' && currentHash() !== 'comps' && state.sort.key === 'hour' && state.compare.length;
     app.replaceChildren(h('div', { class: 'wrap' }, [header(!focusedTop), tabs(), page]));

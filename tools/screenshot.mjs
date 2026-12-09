@@ -104,9 +104,20 @@ try {
   if (!boot || !boot.rows) throw new Error(`page has no radar data: ${JSON.stringify(boot)}`);
 
   await applyState('board', evalJs, delay);
+  // Exercise the original FARM-view assertions as well as the unfiltered cover.
+  await evalJs(`document.querySelector('[data-verdict="FARM"]').click()`);
   const boardOk = await evalJs(boardAssert);
   const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.farm && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
   if (!boardPass) throw new Error('board default view failed: ' + JSON.stringify(boardOk));
+  await applyState('board', evalJs, delay);
+  const allRanks = await evalJs(`(() => {
+    const rows = document.querySelectorAll('table.board tr.row');
+    return document.querySelector('[data-verdict=""]').getAttribute('aria-pressed') === 'true'
+      && rows.length === window.RADAR.rows.length
+      && rows[0].querySelector('.name-btn').textContent === window.RADAR.rows[0].name
+      && rows[0].getBoundingClientRect().bottom <= innerHeight;
+  })()`);
+  if (!allRanks) throw new Error('All must open with the first ranked protocol visible');
   await shot('1-board.jpg');
 
   await applyState('detail', evalJs, delay);
