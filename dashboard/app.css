@@ -132,6 +132,7 @@ input, select { background: var(--surface); border: 1px solid var(--line); borde
 .seg button[aria-pressed="true"] { color: var(--text); background: #2a2a2a; }
 .chip { padding: 4px 10px; border: 1px solid var(--accent); border-radius: 999px; color: var(--text); font-size: 13px; }
 .shown { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.farm-lead { color: var(--text); font: 1.0625rem/1.4 var(--sans); }
 .name-btn { font-weight: 500; text-align: left; white-space: normal; }
 .name-btn:hover { color: var(--accent); }
 .badge { display: inline-block; margin-top: 2px; padding: 0 6px; border-radius: 999px; font-size: 11px; line-height: 1.5; }

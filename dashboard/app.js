@@ -6,7 +6,7 @@
   var DEFAULT_DEP = DATA.default_deposit_usd || 10000;
   var DEFAULT_SHARE = 0.07;
   function fresh() {
-    return { q: '', category: '', verdict: '', deposit: String(DEFAULT_DEP), share: DEFAULT_SHARE, open: {}, watch: false, sort: { key: 'rank', dir: 1 }, compare: [] };
+    return { q: '', category: '', verdict: 'FARM', deposit: String(DEFAULT_DEP), share: DEFAULT_SHARE, open: {}, watch: false, sort: { key: 'rank', dir: 1 }, compare: [] };
   }
   var state = fresh();
   function resetView() { state = fresh(); render(); }
@@ -62,13 +62,23 @@
   }
 
   var asideGroups = DATA.ledger.filter(function (seg) { return seg.label !== 'Ranked' && seg.label !== 'Records a token'; });
-  var largestAside = leadersByTvl(asideGroups, 6);
-  var largestNonCex = leadersByTvl(asideGroups.filter(function (seg) { return seg.label !== 'CEX'; }), 3);
+  var house = DATA.evidence.house;
+  var houseMiss = times(DATA.evidence.heldout.loo_median) + ' vs ' + times(house.median) + ' house (' + house.multiple + '×TVL)';
+  var topAside = leadersByHouse(asideGroups, 6);
+  var topNonCex = leadersByHouse(asideGroups.filter(function (seg) { return seg.label !== 'CEX'; }), 3);
   var bands = DATA.evidence.coverage_bands;
 
-  function leadersByTvl(groups, limit) {
+  function houseValue(p) {
+    // Kit 181: half-weight the clamped weekly change. Maturity rises over three years; an unknown age counts as one year.
+    var change = Math.max(-60, Math.min(120, p.change_7d ?? 0));
+    var growth = 1 + 0.5 * (change / 100);
+    var maturity = 0.6 + (Math.min(p.age_days ?? 365, 1095) / 1095) * 0.4;
+    return Math.max(1, Math.round(p.tvl_usd * house.multiple * growth * maturity));
+  }
+
+  function leadersByHouse(groups, limit) {
     return groups.flatMap(function (seg) { return seg.members || []; }).sort(function (a, b) {
-      return b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
+      return houseValue(b) - houseValue(a) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
     }).slice(0, limit);
   }
 
@@ -102,8 +112,8 @@
       })),
       h('section', { class: 'proof exclusions' }, [
         h('h2', { text: 'Never ranked: ' + setAsideCount() + ' set aside' }),
-        h('p', { text: 'Largest by TVL' }),
-        h('ul', null, largestAside.map(function (p) {
+        h('p', { text: 'House order: TVL × ' + house.multiple + ' × 7d growth × maturity. Amounts are TVL.' }),
+        h('ul', null, topAside.map(function (p) {
           return h('li', null, [p.name, h('span', { text: money(p.tvl_usd) })]);
         })),
         h('p', { text: 'Traded, custodial or wrapped assets rarely launch a new token; ranking them first points farmers to the wrong targets.' }),
@@ -112,21 +122,20 @@
   }
 
   function accounting(compact) {
-    var ev = DATA.evidence;
     var equation = ledgerTotal() + ' protocols = ' + ledgerCount('Ranked') + ' ranked + ' + ledgerCount('Records a token') + ' live-token + ' + setAsideCount() + ' set aside';
     var parts = asideGroups.map(function (seg) { return seg.count + ' ' + seg.label; }).join(' · ');
     var summary = '';
     if (compact) {
       var rates = bands.map(function (band) { return wholePct(band.high - band.low) + '→' + wholePct(band.measured); });
-      var first = largestAside[0];
-      summary = 'Median miss ' + times(ev.heldout.loo_median) + ' vs ' + times(ev.house.median) + ' house (' + ev.house.multiple + '×TVL) · Stated→measured ' + rates.join(', ') + ' · ';
+      var first = topAside[0];
+      summary = 'Median miss ' + houseMiss + ' · Stated→measured ' + rates.join(', ') + ' · ';
       if (first) summary += first.name + ' ' + money(first.tvl_usd) + ' aside · ';
     }
     return h('section', { class: 'accounting' }, [
       h('div', { class: 'account-line' }, [
         h('span', null, [summary, h('strong', { text: equation })]), h('span', { text: parts }),
-        compact && largestNonCex.length > 0 ? h('span', {
-          text: 'Largest non-CEX set-asides: ' + largestNonCex.map(function (p) { return p.name + ' ' + money(p.tvl_usd); }).join(' · '),
+        compact && topNonCex.length > 0 ? h('span', {
+          text: 'Non-CEX by house score: ' + topNonCex.map(function (p) { return p.name + ' ' + money(p.tvl_usd); }).join(' · '),
         }) : null,
       ]),
       ledgerStack(),
@@ -135,9 +144,8 @@
 
   function boardPage() {
     var focused = state.sort.key === 'hour' && state.compare.length > 0;
-    var filtered = state.q.trim() || state.category || state.verdict || state.watch || state.compare.length || Object.keys(state.open).length || state.sort.key !== 'rank';
-    var ev = DATA.evidence;
-    var strip = 'Leave-one-out: ' + times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat (fitted TVL multiple) · Odds Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3) + ' base';
+    var filtered = state.q.trim() || state.category || (state.verdict && state.verdict !== 'FARM') || state.watch || state.compare.length || Object.keys(state.open).length || state.sort.key !== 'rank';
+    var strip = 'Leave-one-out: ' + houseMiss + ' · Odds Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3) + ' base';
     return h('div', { class: 'board-page' }, [
       focused ? null : coverPanels(), accounting(focused),
       h('p', { class: 'evidence-line', text: strip }), integrity(),
@@ -593,6 +601,7 @@
     DATA.rows.forEach(function (row) { if (!seen[row.category]) { seen[row.category] = true; categories.push(row.category); } });
     categories.sort();
     var tally = liveTally(DATA.rows);
+    var farmLead = state.verdict === 'FARM' && shown === tally.FARM && state.sort.key === 'rank' && state.sort.dir === 1 ? rows[0] : null;
     var deps = [['1000', '$1k'], ['10000', '$10k']];
     var shares = [[0.035, '3.5%'], [0.07, '7%'], [0.14, '14%']];
     var chips = [];
@@ -628,7 +637,10 @@
           onclick: function () { state.verdict = item[0]; render(); },
         });
       })),
-    ].concat(chips).concat([h('span', { class: 'shown', text: shown + ' of ' + DATA.rows.length + ' rows · ' + money(tvlSum) + ' TVL · ' + money(implSum) + ' implied' })]));
+    ].concat(chips).concat([h('span', { class: 'shown' }, [
+      shown + ' of ' + DATA.rows.length + ' rows · ' + money(tvlSum) + ' TVL · ' + money(implSum) + ' implied',
+      farmLead ? h('strong', { class: 'farm-lead', text: ' · FARM #1: ' + farmLead.name + ' (overall #' + farmLead.rank + ')' }) : null,
+    ])]));
   }
 
   function compareTray() {

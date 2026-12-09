@@ -16,7 +16,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { ageDays, boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -53,7 +53,17 @@ if (issue !== null) {
 
 mkdirSync(out, { recursive: true, mode: 0o755 });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`, { mode: 0o644 });
-writeFileSync(join(out, 'data.js'), dataScript(radar), { mode: 0o644 });
+// The cover applies the house formula only to named set-asides. Their dates and growth never enter board.json.
+const bySlug = new Map(snapshot.protocols.map(p => [p.slug, p]));
+const ledger = radar.ledger.map(group => {
+  if (!group.members) return group;
+  const members = group.members.map(member => {
+    const p = bySlug.get(member.slug)!;
+    return { ...member, change_7d: p.change_7d, age_days: ageDays(snapshot.as_of, p.listed_at) };
+  });
+  return { ...group, members };
+});
+writeFileSync(join(out, 'data.js'), dataScript({ ...radar, ledger }), { mode: 0o644 });
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
 function copyFiles(from: string, to: string): string[] {

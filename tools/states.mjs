@@ -49,6 +49,8 @@ export async function applyState(name, evalJs, delay) {
   await delay(100);
 }
 
+const houseStrip = `document.querySelector('.evidence-line').textContent.startsWith('Leave-one-out: ' + times(ev.heldout.loo_median) + ' vs ' + times(ev.house.median) + ' house (' + ev.house.multiple + '×TVL) · ') && !text.includes(times(ev.flat.median) + ' flat')`;
+
 export const boardAssert = `(() => {
   var d = window.RADAR;
   var have = {};
@@ -64,7 +66,9 @@ export const boardAssert = `(() => {
   });
   var farm = document.querySelector('[data-verdict="FARM"]');
   var farmN = farm ? Number((farm.textContent.match(/\\d+/) || [])[0]) : 0;
-  var rows = document.querySelectorAll('table.board tbody tr.row').length;
+  var rows = Array.from(document.querySelectorAll('table.board tbody tr.row'));
+  var first = rows[0];
+  var lead = document.querySelector('.farm-lead');
   var sorted = document.querySelector('th.sorted .th-sort');
   var chip = document.querySelector('.asof .chip');
   return {
@@ -73,9 +77,12 @@ export const boardAssert = `(() => {
     farm: farm && farm.getAttribute('aria-pressed') === 'true',
     rank: !!(sorted && sorted.textContent.indexOf('Rank') === 0),
     chip: !!(chip && chip.textContent === 'Set aside ' + aside),
-    rows: rows,
-    rowMatch: rows === farmN && rows >= 16,
-    heldout: text.indexOf(times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat') >= 0,
+    rows: rows.length,
+    rowMatch: rows.length === farmN && rows.length >= 16 && rows.every(row => row.querySelector('.verdict .pill').textContent === 'FARM'),
+    firstFarm: !!(first && lead && sorted.getAttribute('aria-sort') === 'ascending'
+      && lead.textContent.includes('FARM #1: ' + first.querySelector('.name-btn').textContent + ' (overall #' + first.cells[1].firstChild.textContent + ')')
+      && first.getBoundingClientRect().top >= 0 && first.getBoundingClientRect().bottom <= innerHeight),
+    heldout: ${houseStrip},
     brier: text.indexOf('Brier ' + d.odds.brier.toFixed(3) + ' vs ' + d.odds.base_brier.toFixed(3)) >= 0,
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
@@ -110,7 +117,7 @@ export const filterAssert = `(() => {
     expanded: document.querySelectorAll('table.board tbody tr.expanded').length,
     cmpW: Math.round(boxW),
     slack: Math.round(boxW - tableW),
-    heldout: text.indexOf(times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat') >= 0,
+    heldout: ${houseStrip},
     brier: text.indexOf('Brier ' + d.odds.brier.toFixed(3) + ' vs ' + d.odds.base_brier.toFixed(3)) >= 0,
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
