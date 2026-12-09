@@ -174,3 +174,8 @@ svg.chart text { fill: #9a9a9a; font-family: var(--sans); font-size: 11px; }
 .evidence-line { margin: 0 0 2px; color: var(--secondary); font-size: 13px; font-variant-numeric: tabular-nums; font-family: var(--mono); }
 .oneline, .farmcap { margin: 0 0 2px; color: var(--secondary); font-size: 12px; line-height: 1.35; }
 .farmcap { color: var(--text); }
+.stat-strip { grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 4px 0; }
+.stat-strip div { padding: 3px 8px; background: var(--surface); border-left: 2px solid var(--accent); }
+.stat-strip dt { font-size: 12px; }
+.stat-strip dd { text-align: left; font-weight: 600; }
+#export-csv { color: var(--accent); }

@@ -26,6 +26,7 @@ export async function applyState(name, evalJs, delay) {
     if (farm && farm.getAttribute('aria-pressed') !== 'true') farm.click();
   `);
   await delay(60);
+  if (name === 'farm') return;
   await evalJs(`
     var chain = document.getElementById('chain');
     var wanted = 'Ethereum';
@@ -138,7 +139,7 @@ export const filterAssert = `(() => {
     expanded: document.querySelectorAll('table.board tbody tr.expanded').length,
     cmpW: Math.round(boxW),
     slack: Math.round(boxW - tableW),
-    heldout: text.indexOf(times(ev.heldout.loo_median)) >= 0 && text.indexOf(times(ev.flat.median) + ' flat') >= 0,
+    heldout: !!document.querySelector('.evidence-line') && !!document.querySelector('.ticks') && text.indexOf(times(ev.heldout.loo_median)) >= 0 && text.indexOf(times(ev.flat.median) + ' flat') >= 0,
     brier: text.indexOf(d.odds.brier.toFixed(3)) >= 0 && text.indexOf(d.odds.base_brier.toFixed(3)) >= 0,
     ranks: text.indexOf('Ranks 1–' + d.rows.length) >= 0,
     order: text.indexOf('Values never rise') >= 0,
@@ -148,4 +149,16 @@ export const filterAssert = `(() => {
     recomputed: text.indexOf(d.rows.length + '/' + d.rows.length + ' recomputed') >= 0,
     tight: text.indexOf('All ' + d.counts.protocols + ' protocols') < 0
   };
+})()`;
+
+export const farmAssert = `(() => {
+  const d = window.RADAR, e = d.evidence;
+  const cards = [...document.querySelectorAll('.stat-strip dd')].map(x => x.textContent);
+  const expected = [e.heldout.loo_median.toFixed(2) + '× vs ' + e.flat.median.toFixed(2) + '× flat',
+    d.odds.brier.toFixed(3) + ' vs ' + d.odds.base_brier.toFixed(3), String(d.counts.pre_token - d.rows.length),
+    String(d.view_verdicts.FARM), d.counts.watchlist_on_board + '/' + d.watchlist.length];
+  const pills = [...document.querySelectorAll('table.board .verdict .pill')];
+  return cards.length === expected.length && cards.every((v, i) => v === expected[i]) &&
+    pills.length === d.view_verdicts.FARM && pills.every(p => p.textContent === 'FARM') &&
+    document.querySelector('[data-verdict="FARM"]').getAttribute('aria-pressed') === 'true';
 })()`;

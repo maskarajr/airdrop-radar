@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { buildFarmSteps, isOddsEligible, isPreToken } from '../lib/model.ts';
-import { applyState, boardAssert } from './states.mjs';
+import { applyState, boardAssert, farmAssert, filterAssert } from './states.mjs';
 
 const snapPath = process.argv[3] || '';
 if (!snapPath) throw new Error('snapshot path required');
@@ -141,6 +141,23 @@ function planBudgets() {
 }
 
 let ws;
+
+async function exportedView() {
+  // Intercept only the download navigation; read the actual Blob made by the export button.
+  const original = HTMLAnchorElement.prototype.click;
+  let contents;
+  HTMLAnchorElement.prototype.click = function () {
+    if (this.download === 'board.csv') contents = fetch(this.href).then(r => r.text());
+  };
+  try {
+    document.getElementById('export-csv').click();
+    const ranks = Array.from(document.querySelectorAll('table.board tbody tr.row'), r => Number(r.cells[1].firstElementChild.textContent));
+    return { csv: await contents, ranks };
+  } finally {
+    HTMLAnchorElement.prototype.click = original;
+  }
+}
+
 let failed = 0;
 function report(name, ok, detail) {
   process.stdout.write(`${ok ? 'pass' : 'FAIL'}  ${name}${detail ? '  ' + detail : ''}\n`);
@@ -188,7 +205,7 @@ try {
   await send('Runtime.enable');
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1440, deviceScaleFactor: 1, mobile: false });
   async function evalJs(expression) {
-    const result = await send('Runtime.evaluate', { expression, returnByValue: true });
+    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'page script failed');
     return result.result?.value;
   }
@@ -201,12 +218,19 @@ try {
   const boot = await evalJs('!!(window.RADAR && window.RADAR.rows)');
   if (!boot) throw new Error('page has no radar data');
 
-  for (const name of ['board', 'detail', 'filtered', 'comps', 'evidence']) {
+  const csvLines = readFileSync(resolve(outDir, 'board.csv'), 'utf8').trimEnd().split('\n');
+  for (const name of ['board', 'farm', 'detail', 'filtered', 'comps', 'evidence']) {
     await applyState(name, evalJs, delay);
     const clip = await evalJs(CLIP);
     report('clip-' + name, clip.n === 0, clip.bad.join(' | '));
     const overlap = await evalJs(OVERLAP);
     report('overlap-' + name, overlap.length === 0, overlap.join(' || '));
+    if (name === 'board' || name === 'filtered') {
+      const view = await evalJs(`(${exportedView})()`);
+      const expected = [csvLines[0], ...view.ranks.map(rank => csvLines[rank]), ''].join('\n');
+      report('csv-' + name, !!view.csv && view.csv === expected, `${view.ranks.length} rows in screen order, including economics`);
+    }
+    if (name === 'farm') report('farm-cover', await evalJs(farmAssert), 'five stats and only FARM rows');
     if (name === 'board') {
       const cover = await evalJs(boardAssert);
       report('default-view', Object.values(cover).every(Boolean), 'rank, caption, verdict tally and integrity');
@@ -238,6 +262,8 @@ try {
       report('detail-economics', !!economics, 'selectable deposit × share grid and visible net breakdown');
     }
     if (name === 'filtered') {
+      const compact = await evalJs(filterAssert);
+      report('filtered-strip', compact.heldout && compact.brier && compact.recomputed, 'one-line evidence and integrity chips');
       const expanded = await evalJs(`document.querySelectorAll('table.board tbody tr.expanded').length`);
       report('expanded-count', expanded === 1, String(expanded));
     }

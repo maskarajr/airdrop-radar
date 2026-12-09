@@ -209,6 +209,17 @@
     return h('p', { class: 'farmcap', text: '#' + top.rank + ' ' + top.name + ' · ' + money(top.implied_value_usd) + ' implied. Default ' + depositLabel(DEFAULT_DEP) + ' / ' + shareLabel(DEFAULT_SHARE) + ': ' + tally.FARM + ' FARM · ' + tally.MARGINAL + ' MARGINAL · ' + tally.SKIP + ' SKIP. Rank ranges: ' + rankMethod + '.' });
   }
 
+  function statStrip() {
+    var e = DATA.evidence;
+    var stats = [
+      ['Held-out miss', times(e.heldout.loo_median) + ' vs ' + times(e.flat.median) + ' flat'],
+      ['Brier vs base', DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3)],
+      ['Set aside', setAsideCount()], ['Worth farming', liveTally(DATA.rows).FARM],
+      ['Watchlist', DATA.counts.watchlist_on_board + '/' + DATA.watchlist.length],
+    ];
+    return h('dl', { class: 'stat-strip' }, stats.map(([label, value]) => h('div', null, [h('dt', { text: label }), h('dd', { text: value })])));
+  }
+
   function formulaLine() {
     var e = DATA.evidence;
     var anchor = e.kind === 'category-median' ? 'TVL × the category, family or global median ratio' :
@@ -246,13 +257,17 @@
     return DATA.counts.watchlist_in_fit + ' of ' + DATA.counts.watchlist + ' watchlist protocols are inside the odds fit';
   }
 
+  function tableHead(labels, numericFrom) {
+    return h('thead', null, [h('tr', null, labels.map((label, i) => h('th', { class: i >= numericFrom ? 'num' : '', text: label })))]);
+  }
+
   function termTable(compact) {
     var ev = DATA.evidence;
     var fold = ev.odds_model.folds + '-fold';
     var oddsRows = ev.odds_terms.filter(term => !compact || term.kind !== 'logistic' || term.shipped);
     var fit = h('table', null, [
       h('caption', { text: 'Value miss · ' + times(ev.flat.median) + ' flat · ' + Math.round(ev.band_coverage * 100) + '% inside band. Keep only if both median misses fall vs the last kept model (start: category median ' + times(ev.baseline.median) + ' / ' + times(ev.baseline.walk_median) + ').' }),
-      h('thead', null, [h('tr', null, [h('th', { text: 'Value term' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'LOO' }), h('th', { class: 'num', text: 'Walk' })])]),
+      tableHead(['Value term', 'Status', 'LOO', 'Walk'], 2),
       h('tbody', null, ev.terms.map(function (term) {
         return h('tr', null, [
           h('td', { text: term.term }),
@@ -264,15 +279,12 @@
     ]);
     var ladder = h('table', { class: 'odds-tests' }, [
       h('caption', { text: 'Token record · ' + (DATA.odds.train + DATA.odds.test) + ' eligible · ' + fitCoverage() + '. Keep a term when it does not raise even/odd Brier and does not raise ' + fold + ' Brier.' }),
-      h('thead', null, [h('tr', null, [h('th', { text: 'Odds model' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'Even/odd Brier' }), h('th', { class: 'num', text: 'AUC' }), h('th', { class: 'num', text: fold + ' Brier' }), h('th', { class: 'num', text: 'AUC' })])]),
+      tableHead(['Odds model', 'Status', 'Even/odd Brier', 'AUC', fold + ' Brier', 'AUC'], 2),
       h('tbody', null, oddsRows.map(function (term) {
         return h('tr', null, [
           h('td', { text: compact && term.kind === 'logistic' ? 'Ridge logistic' : term.term }),
           h('td', { text: termStatus(term) }),
-          h('td', { class: 'num', text: term.brier.toFixed(3) }),
-          h('td', { class: 'num', text: term.auc.toFixed(3) }),
-          h('td', { class: 'num', text: term.fold_brier.toFixed(3) }),
-          h('td', { class: 'num', text: term.fold_auc.toFixed(3) }),
+          ...[term.brier, term.auc, term.fold_brier, term.fold_auc].map(v => h('td', { class: 'num', text: v.toFixed(3) })),
         ]);
       })),
     ]);
@@ -404,23 +416,14 @@
       return (row.name + ' ' + row.category + ' ' + row.primary_chain).toLowerCase().indexOf(q) !== -1;
     });
     var key = state.sort.key;
-    var dir = state.sort.dir;
+    var fields = { rank: 'rank', tvl: 'tvl_usd', change: 'change_7d', age: 'age_days', odds: 'p_token', launch: 'launch_value_usd', implied: 'implied_value_usd' };
+    function value(row) {
+      if (key === 'hour' || key === 'net') return economics(row, depositOf())[key === 'hour' ? 'perHour' : 'net'];
+      return row[fields[key]] ?? -Infinity;
+    }
     list.sort(function (a, b) {
-      var ea = economics(a, depositOf(a));
-      var eb = economics(b, depositOf(b));
-      var va;
-      var vb;
-      if (key === 'rank') { va = a.rank; vb = b.rank; }
-      else if (key === 'tvl') { va = a.tvl_usd; vb = b.tvl_usd; }
-      else if (key === 'change') { va = a.change_7d === null ? -1e18 : a.change_7d; vb = b.change_7d === null ? -1e18 : b.change_7d; }
-      else if (key === 'age') { va = a.age_days === null ? -1 : a.age_days; vb = b.age_days === null ? -1 : b.age_days; }
-      else if (key === 'odds') { va = a.p_token; vb = b.p_token; }
-      else if (key === 'launch') { va = a.launch_value_usd; vb = b.launch_value_usd; }
-      else if (key === 'implied') { va = a.implied_value_usd; vb = b.implied_value_usd; }
-      else if (key === 'net') { va = ea.net; vb = eb.net; }
-      else if (key === 'hour') { va = ea.perHour; vb = eb.perHour; }
-      else { va = a.rank; vb = b.rank; }
-      if (va !== vb) return va < vb ? -dir : dir;
+      var va = value(a), vb = value(b);
+      if (va !== vb) return va < vb ? -state.sort.dir : state.sort.dir;
       return a.rank - b.rank;
     });
     return list;
@@ -459,15 +462,19 @@
     var categories = Array.from(new Set(DATA.rows.map(row => row.category))).sort();
     var chains = Array.from(new Set(DATA.rows.map(row => row.primary_chain))).sort();
     var tally = liveTally(DATA.rows);
+    var labels = { q: 'Search ' + state.q.trim(), watch: 'Watchlist', category: state.category, chain: 'Chain ' + state.chain,
+      band: state.band, minIv: 'Implied ≥ $' + state.minIv + 'M', verdict: state.verdict };
     var chips = [];
-    if (state.q.trim()) chips.push(h('button', { type: 'button', class: 'chip', text: 'Search ' + state.q.trim() + ' ×', onclick: function () { state.q = ''; render(); } }));
-    if (state.watch) chips.push(h('button', { type: 'button', class: 'chip', text: 'Watchlist ×', onclick: function () { state.watch = false; render(); } }));
-    if (state.category) chips.push(h('button', { type: 'button', class: 'chip', text: state.category + ' ×', onclick: function () { state.category = ''; render(); } }));
-    if (state.chain) chips.push(h('button', { type: 'button', class: 'chip', text: 'Chain ' + state.chain + ' ×', onclick: function () { state.chain = ''; render(); } }));
-    if (state.band) chips.push(h('button', { type: 'button', class: 'chip', text: state.band + ' ×', onclick: function () { state.band = ''; render(); } }));
-    if (state.minIv) chips.push(h('button', { type: 'button', class: 'chip', text: 'Implied ≥ $' + state.minIv + 'M ×', onclick: function () { state.minIv = ''; render(); } }));
-    if (state.verdict) chips.push(h('button', { type: 'button', class: 'chip', text: state.verdict + ' ×', onclick: function () { state.verdict = ''; render(); } }));
-    if (chips.length) chips.push(h('button', { type: 'button', class: 'chip', text: 'Clear filters', onclick: function () { state.q = ''; state.watch = false; state.category = ''; state.chain = ''; state.band = ''; state.minIv = ''; state.verdict = ''; render(); } }));
+    function clear(key) { state[key] = key === 'watch' ? false : ''; }
+    for (const key of Object.keys(labels)) {
+      if (key === 'q' ? !state.q.trim() : !state[key]) continue;
+      chips.push(h('button', { class: 'chip', text: labels[key] + ' ×', onclick: () => { clear(key); render(); } }));
+    }
+    if (chips.length) chips.push(h('button', { class: 'chip', text: 'Clear filters', onclick: () => { Object.keys(labels).forEach(clear); render(); } }));
+    function select(key, label, values) {
+      return h('select', { id: key, onchange: ev => { state[key] = ev.target.value; render(); } },
+        [h('option', { value: '', text: label }), ...values.map(v => h('option', { value: v, text: v, selected: v === state[key] ? '' : null }))]);
+    }
     return h('div', { class: 'controls' }, [
       h('button', { id: 'reset', text: 'Reset', onclick: resetView }),
       h('div', { class: 'seg' }, rules.deposits_usd.map(function (dep) {
@@ -481,15 +488,8 @@
         h('input', { id: 'watch', type: 'checkbox', checked: state.watch ? 'checked' : null, onchange: function (ev) { state.watch = ev.target.checked; render(); } }),
         ' Watchlist only',
       ]),
-      h('select', { id: 'category', onchange: function (ev) { state.category = ev.target.value; render(); } }, [h('option', { value: '', text: 'All categories' })].concat(categories.map(function (c) {
-        return h('option', { value: c, text: c, selected: c === state.category ? 'selected' : null });
-      }))),
-      h('select', { id: 'chain', onchange: function (ev) { state.chain = ev.target.value; render(); } }, [h('option', { value: '', text: 'All chains' })].concat(chains.map(function (c) {
-        return h('option', { value: c, text: c, selected: c === state.chain ? 'selected' : null });
-      }))),
-      h('select', { id: 'band', onchange: function (ev) { state.band = ev.target.value; render(); } }, [h('option', { value: '', text: 'All TVL bands' })].concat(rules.tvl_bands.map(function (b) {
-        return h('option', { value: b.label, text: b.label, selected: b.label === state.band ? 'selected' : null });
-      }))),
+      select('category', 'All categories', categories), select('chain', 'All chains', chains),
+      select('band', 'All TVL bands', rules.tvl_bands.map(b => b.label)),
       h('input', { id: 'miniv', type: 'number', min: '0', step: '1', placeholder: 'Min implied $M', value: state.minIv, oninput: function (ev) { state.minIv = ev.target.value; render(); } }),
       h('div', { class: 'seg', id: 'verdict' }, [['', 'All ' + (tally.FARM + tally.MARGINAL + tally.SKIP)]].concat(['FARM', 'MARGINAL', 'SKIP'].map(function (v) {
         return [v, v + ' ' + tally[v]];
@@ -502,7 +502,19 @@
           onclick: function () { state.verdict = item[0]; render(); },
         });
       })),
-    ].concat(chips).concat([h('span', { class: 'shown', text: shown + ' of ' + DATA.rows.length + ' rows · ' + money(tvlSum) + ' TVL · ' + money(implSum) + ' implied' })]));
+    ].concat(chips, [h('span', { class: 'shown', text: shown + ' of ' + DATA.rows.length + ' rows · ' + money(tvlSum) + ' TVL · ' + money(implSum) + ' implied' }),
+      h('button', { id: 'export-csv', text: 'Export CSV', onclick: () => downloadCsv(rows) })]));
+  }
+
+  function downloadCsv(rows) {
+    var dep = depositOf();
+    var csv = boardCsv(rows, dep, state.share, row => {
+      var e = economics(row, dep);
+      return [verdictOf(e.net, e.perHour), e.net, e.perHour];
+    });
+    var url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    h('a', { href: url, download: 'board.csv' }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
   function compareTray() {
@@ -625,7 +637,7 @@
     var ratios = list.map(function (item) { return item.c.mcap_tvl; }).sort(function (a, b) { return a - b; });
     var median = ratios.length === 0 ? 0 : ratios.length % 2 ? ratios[(ratios.length - 1) / 2] : (ratios[ratios.length / 2 - 1] + ratios[ratios.length / 2]) / 2;
     return h('table', null, [
-      h('thead', null, [h('tr', null, [h('th', { text: 'Peer' }), h('th', { class: 'num', text: 'Market cap' }), h('th', { class: 'num', text: 'TVL' }), h('th', { class: 'num', text: 'Mcap/TVL' })])]),
+      tableHead(['Peer', 'Market cap', 'TVL', 'Mcap/TVL'], 1),
       h('tbody', null, list.map(function (item) {
         return h('tr', null, [h('td', { text: item.c.name }), h('td', { class: 'num', text: money(item.c.mcap_usd) }), h('td', { class: 'num', text: money(item.c.tvl_usd) }), h('td', { class: 'num', text: times(item.c.mcap_tvl) })]);
       })),
@@ -696,15 +708,12 @@
         h('section', { class: 'panel' }, [
           h('h3', { text: 'What moves the value' }),
           h('table', null, [
-            h('thead', null, [h('tr', null, [h('th', { text: 'Case' }), h('th', { class: 'num', text: 'Implied' })])]),
+            tableHead(['Case', 'Implied'], 1),
             h('tbody', null, [
-              h('tr', { class: 'as-recorded' }, [h('td', { text: 'As recorded' }), h('td', { class: 'num', text: money(recorded) })]),
-              h('tr', null, [h('td', { text: 'TVL −' + Math.round((1 - frac) * 100) + '%' }), h('td', { class: 'num', text: money(tvlDown) })]),
-              h('tr', null, [h('td', { text: 'TVL ×' + multiple }), h('td', { class: 'num', text: money(impliedValue(row, row.tvl_usd * multiple)) })]),
-              h('tr', null, [h('td', { text: 'TVL ÷' + multiple }), h('td', { class: 'num', text: money(impliedValue(row, row.tvl_usd / multiple)) })]),
-              h('tr', null, [h('td', { text: 'Flat weekly TVL' }), h('td', { class: 'num', text: money(flat7) })]),
-              h('tr', null, [h('td', { text: row.age_days === null ? 'Listing age unknown' : 'Listing age +' + rules.age_shift_days + ' days' }), h('td', { class: 'num', text: money(aged) })]),
-            ]),
+              ['As recorded', recorded], ['TVL −' + Math.round((1 - frac) * 100) + '%', tvlDown],
+              ['TVL ×' + multiple, impliedValue(row, row.tvl_usd * multiple)], ['TVL ÷' + multiple, impliedValue(row, row.tvl_usd / multiple)],
+              ['Flat weekly TVL', flat7], [row.age_days === null ? 'Listing age unknown' : 'Listing age +' + rules.age_shift_days + ' days', aged],
+            ].map(([label, value], i) => h('tr', { class: i === 0 ? 'as-recorded' : '' }, [h('td', { text: label }), h('td', { class: 'num', text: money(value) })]))),
           ]),
         ]),
         h('section', { class: 'panel' }, [
@@ -720,7 +729,7 @@
         h('section', { class: 'panel' }, [
           h('h3', { text: 'Verdict by drop share and deposit' }),
           h('table', { class: 'grid3' }, [
-            h('thead', null, [h('tr', null, [h('th', { text: 'Drop share' })].concat(rules.deposits_usd.map(function (size) { return h('th', { text: depositLabel(size) }); })))]),
+            tableHead(['Drop share', ...rules.deposits_usd.map(depositLabel)], 1),
             h('tbody', null, gridRows),
           ]),
         ]),
@@ -822,7 +831,7 @@
       rows.length === 0
         ? h('p', { class: 'empty', text: 'No traded token matches this search. Clear the box to list comparables.' })
         : h('table', { class: 'board comps' }, [
-          h('thead', null, [h('tr', null, [h('th', { text: 'Protocol' }), h('th', { text: 'Category' }), h('th', { class: 'num', text: 'Market cap' }), h('th', { class: 'num', text: 'TVL' }), h('th', { class: 'num', text: 'Mcap/TVL' })])]),
+          tableHead(['Protocol', 'Category', 'Market cap', 'TVL', 'Mcap/TVL'], 2),
           h('tbody', null, body),
         ]),
     ]);
@@ -862,7 +871,7 @@
         var line = times(ev.heldout.loo_median) + ' vs ' + times(ev.flat.median) + ' flat · Brier ' + DATA.odds.brier.toFixed(3) + ' vs ' + DATA.odds.base_brier.toFixed(3);
         page = h('div', null, [h('p', { class: 'evidence-line', text: line + ' · ' + DATA.separation_text }), integrity(), board()]);
       } else {
-        var head = [termTable(true), h('p', { class: 'sep', text: DATA.separation_text }), integrity()];
+        var head = [state.verdict === 'FARM' && statStrip(), termTable(true), h('p', { class: 'sep', text: DATA.separation_text }), integrity()];
         page = tight
           ? h('div', null, head.concat([board()]))
           : h('div', null, head.concat([ledger(true), farmCaption(), board()]));

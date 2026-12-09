@@ -16,7 +16,8 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, farmVerdict, parseSnapshot, positionNet, type BoardRow } from './lib/model.ts';
+import boardCsv from './dashboard/board-csv.js';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -56,6 +57,11 @@ if (issue !== null) {
 
 mkdirSync(out, { recursive: true, mode: 0o755 });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`, { mode: 0o644 });
+const deposit = radar.default_deposit_usd, share = radar.settings.default_share;
+writeFileSync(join(out, 'board.csv'), boardCsv(board, deposit, share, (r: BoardRow) => {
+  const e = positionNet(r.implied_value_usd, r.tvl_usd, deposit, share, r.gas_total_usd, r.fee_rate, r.hold_days, r.work_minutes);
+  return [farmVerdict(e.net_usd, e.per_hour_usd), e.net_usd, e.per_hour_usd];
+}));
 writeFileSync(join(out, 'data.js'), dataScript(radar), { mode: 0o644 });
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */

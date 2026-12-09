@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyState, boardAssert, filterAssert } from './states.mjs';
+import { applyState, farmAssert, filterAssert } from './states.mjs';
 
 const outDir = resolve(process.argv[2] || 'out');
 const pageUrl = pathToFileURL(resolve(outDir, 'dashboard/index.html')).href;
@@ -105,10 +105,8 @@ try {
   const boot = await evalJs('({rows: !!(window.RADAR && window.RADAR.rows), text: document.body.innerText.slice(0, 80)})');
   if (!boot || !boot.rows) throw new Error(`page has no radar data: ${JSON.stringify(boot)}`);
 
-  await applyState('board', evalJs, delay);
-  const boardOk = await evalJs(boardAssert);
-  const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.all && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
-  if (!boardPass) throw new Error('board default view failed: ' + JSON.stringify(boardOk));
+  await applyState('farm', evalJs, delay);
+  if (!await evalJs(farmAssert)) throw new Error('FARM cover or stat strip disagrees with the data');
   await shot('1-board.jpg');
 
   await applyState('detail', evalJs, delay);
