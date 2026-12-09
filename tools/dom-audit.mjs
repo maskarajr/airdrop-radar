@@ -209,6 +209,14 @@ try {
     if (name === 'board') {
       const cover = await evalJs(boardAssert);
       report('default-view', Object.values(cover).every(Boolean), 'rank, caption, verdict tally and integrity');
+      const extremes = await evalJs(`(() => {
+        const rows = document.querySelectorAll('table.board tbody tr.row');
+        return window.RADAR.rows.filter(r => Math.abs(r.change_7d) > 999).every(r => {
+          const cell = rows[r.rank - 1].cells[6];
+          return cell.textContent === (r.change_7d > 0 ? '>999%' : '<-999%') && parseFloat(cell.title) === r.change_7d;
+        });
+      })()`);
+      report('extreme-growth', extremes, 'capped board label, full snapshot value in tooltip');
       const budgets = await evalJs(`(${planBudgets})()`);
       report('plan-budgets', !budgets.error, budgets.error || budgets.detail);
       const geom = await evalJs(GEOM);
