@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
-import { buildFarmSteps } from '../lib/model.ts';
+import { buildFarmSteps, isOddsEligible, isPreToken } from '../lib/model.ts';
 import { applyState, boardAssert } from './states.mjs';
 
 const snapPath = process.argv[3] || '';
@@ -287,6 +287,8 @@ try {
     }
     await evalJs(`location.hash = 'metalx-swap'`);
     await delay(200);
+    const metal = bySlug.get('metalx-swap');
+    const peers = snapshot.protocols.filter(p => p.slug !== metal.slug && p.category === metal.category && isOddsEligible(p));
     const recorded = await evalJs(`(() => {
       var DATA = window.RADAR;
       var row = DATA.rows.filter(function (r) { return r.slug === 'metalx-swap'; })[0];
@@ -295,7 +297,8 @@ try {
         var missing = change === null || change === undefined || !isFinite(change);
         var days = age === null || age === undefined ? m.median_age_days : Math.min(age, 3650);
         var growth = missing ? 0 : Math.max(m.growth_floor, Math.min(m.growth_cap, change));
-        var peer = Object.prototype.hasOwnProperty.call(m.category_rate, category) ? m.category_rate[category] : m.base_rate;
+        var prior = DATA.odds.strength;
+        var peer = (${peers.filter(p => !isPreToken(p)).length} + prior * m.base_rate) / (${peers.length} + prior);
         var x = { ln_tvl: Math.log(tvl), age_years: days / 365, age_unknown: age === null || age === undefined ? 1 : 0, change_7d: growth / 30, change_missing: missing ? 1 : 0, peer_rate: peer };
         var s = m.beta[0];
         for (var i = 0; i < m.features.length; i += 1) s += m.beta[i + 1] * ((x[m.features[i]] - m.mean[i]) / m.scale[i]);

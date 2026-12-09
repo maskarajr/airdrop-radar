@@ -91,6 +91,7 @@ export interface OddsModel {
   features: string[];
   /** Smoothed share of eligible protocols in each category that record a token. */
   category_rate: Record<string, number>;
+  category_counts: Record<string, Counts>;
   base_rate: number;
   /** Substitute age for an unknown listing date, already capped at ten years. */
   median_age_days: number;
@@ -740,8 +741,8 @@ function fitOdds(rows: readonly OddsRow[], mask: OddsMask): OddsFit {
   return fit;
 }
 
-function oddsProbability(fit: OddsFit, row: OddsRow): number {
-  const x = oddsFeatures(row, fit, false);
+function oddsProbability(fit: OddsFit, row: OddsRow, leaveOut: boolean): number {
+  const x = oddsFeatures(row, fit, leaveOut);
   let s = fit.beta[0]!;
   for (let j = 0; j < x.length; j += 1) s += fit.beta[j + 1]! * ((x[j]! - fit.mean[j]!) / fit.scale[j]!);
   return 1 / (1 + Math.exp(-s));
@@ -774,7 +775,7 @@ function signStability(rows: readonly OddsRow[], shipped: OddsFit): Evidence['od
 
 function logisticPredictor(train: readonly OddsRow[], test: readonly OddsRow[], mask: OddsMask): number[] {
   const fit = fitOdds(train, mask);
-  return test.map((r) => oddsProbability(fit, r));
+  return test.map((r) => oddsProbability(fit, r, false));
 }
 
 function fitHierarchy(train: readonly OddsRow[]) {
@@ -896,6 +897,7 @@ function emptyOddsModel(): OddsModel {
     scale: [],
     features: [],
     category_rate: {},
+    category_counts: {},
     base_rate: 0.5,
     median_age_days: 730,
     growth_floor: -30,
@@ -1064,6 +1066,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     oddsRows.push(toOddsRow(protocol));
   }
   const orderedOdds = sortedSlug(oddsRows);
+  const trainingSlugs = new Set(orderedOdds.map(row => row.slug));
   const choice = chooseOdds(orderedOdds);
   evidence.odds_terms = choice.terms;
   const fullBase = oddsBase(orderedOdds);
@@ -1084,13 +1087,14 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
       scale: fit.scale,
       features: fit.features,
       category_rate: rates,
+      category_counts: Object.fromEntries(fit.categories),
       base_rate: fit.base,
       median_age_days: fit.medianAge,
     };
     const level = `logistic: ${fit.features.join(', ')}`;
     oddsFor = (protocol: SnapshotProtocol): OddsAssignment => {
       const row = toOddsRow(protocol);
-      const p = round6p(oddsProbability(fit, row));
+      const p = round6p(oddsProbability(fit, row, trainingSlugs.has(row.slug)));
       return { p, tier: tierOf(p), level };
     };
   } else {
