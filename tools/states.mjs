@@ -52,8 +52,9 @@ export async function applyState(name, evalJs, delay) {
 
 function stepCheck(d, text) {
   const lengths = d.rows.flatMap((row) => row.farm_steps.map((step) => step.trim().length));
-  const count = d.settings.plan_steps;
-  return d.rows.every((row) => row.farm_steps.length === count) && Math.min(...lengths) >= 20 && Math.max(...lengths) <= 600 &&
+  const counts = d.rows.map(r => r.farm_steps.length), min = Math.min(...counts), max = Math.max(...counts);
+  const count = min === max ? min : min + '–' + max;
+  return min >= 3 && max <= 12 && Math.min(...lengths) >= 20 && Math.max(...lengths) <= 600 &&
     text.includes('Board steps ' + count + ' · ' + Math.min(...lengths) + '–' + Math.max(...lengths) + ' characters');
 }
 

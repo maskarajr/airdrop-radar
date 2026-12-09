@@ -107,7 +107,7 @@ function planBudgets() {
     for (const deposit of rules.deposits_usd) {
       const steps = d.plans[row.slug][deposit];
       const where = `${row.slug} at $${deposit}`;
-      if (steps.length !== rules.plan_steps) return { error: `${where}: step count` };
+      if (steps.length < 3 || steps.length > 12 || steps.length !== row.farm_steps.length) return { error: `${where}: step count` };
       let gas = 0, minutes = 0;
       for (const step of steps) {
         const line = `${step.day}: ${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
@@ -118,6 +118,7 @@ function planBudgets() {
         }
         const tx = step.cost.match(/\$([\d.]+) gas/);
         if (tx) gas += cents(Number(tx[1]));
+        if (['weekly', 'exit', 'verify'].includes(step.role) && step.cost !== '$0') return { error: `${where}: paid read` };
         if (step.role === 'hold') {
           const cost = step.cost.match(/^\$([\d,]+) held; \$([\d.]+) fees \+ \$([\d.]+) T-bill$/);
           if (!cost || Number(cost[1].replaceAll(',', '')) !== deposit || cents(Number(cost[2])) !== cents(deposit * row.fee_rate) ||
@@ -226,6 +227,15 @@ try {
     if (name === 'detail') {
       const gaps = await evalJs(GAPS);
       report('panel-gap', gaps.length === 0, gaps.join(' | '));
+      const economics = await evalJs(`(() => {
+        const row = window.RADAR.rows.find(r => r.slug === location.hash.slice(1));
+        const matrix = document.querySelector('.grid3');
+        const netPanel = Array.from(document.querySelectorAll('.panel')).find(p => p.querySelector('h3')?.textContent === 'Net at the selected size');
+        const on = matrix?.querySelector('[aria-pressed="true"]');
+        return row && on && matrix.querySelectorAll('tbody button').length === window.RADAR.settings.deposits_usd.length * window.RADAR.drop_shares.length &&
+          netPanel && netPanel.getBoundingClientRect().bottom <= 1440 && netPanel.querySelector('dd:last-child').textContent === on.querySelector('.pill').textContent;
+      })()`);
+      report('detail-economics', !!economics, 'selectable deposit × share grid and visible net breakdown');
     }
     if (name === 'filtered') {
       const expanded = await evalJs(`document.querySelectorAll('table.board tbody tr.expanded').length`);

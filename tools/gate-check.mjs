@@ -136,7 +136,8 @@ for (const row of rows) {
   }
   if (!farmOk) break;
 }
-check('farm_steps', farmOk, farmDetail || `${rows[0].farm_steps.length} steps`);
+const stepCounts = rows.map(r => r.farm_steps.length);
+check('farm_steps', farmOk, farmDetail || `${Math.min(...stepCounts)}–${Math.max(...stepCounts)} steps`);
 
 function pngSize(buf) {
   if (buf.length < 24 || buf[0] !== 0x89 || buf.toString('ascii', 1, 4) !== 'PNG') return null;

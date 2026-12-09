@@ -42,6 +42,7 @@ export const GAS_CENTS: Record<string, number> = {
   Ethereum: 600,
   Arbitrum: 8,
   Base: 8,
+  Abstract: 8,
   Optimism: 8,
   Unichain: 8,
   Scroll: 12,
@@ -89,7 +90,8 @@ const SETTINGS = {
   tvl_scenario_multiple: 2,
   rank_range: { draws: 80, seed: 0, quantiles: MIDDLE_HALF },
   max_value_usd: 1e14,
-  plan_steps: 10,
+  min_plan_steps: 3,
+  max_plan_steps: 12,
   min_step_chars: 20,
   max_step_chars: 600,
   tvl_bands: [
@@ -510,7 +512,7 @@ export function exitTriggerTvl(tvl: number): number {
   return Math.round(tvl * EXIT_TVL_FRACTION);
 }
 
-export type FarmRole = 'safety' | 'verify' | 'open' | 'follow' | 'hold' | 'mid' | 'weekly' | 'close' | 'exit' | 'log';
+export type FarmRole = 'verify' | 'open' | 'follow' | 'hold' | 'weekly' | 'close' | 'exit';
 
 export interface FarmStep {
   role: FarmRole;
@@ -531,13 +533,11 @@ export function recomputedLabel(have: number, total: number): string {
 
 export function whenLabel(role: FarmRole, hold: number, day?: string): string {
   if (day !== undefined) return day;
-  if (role === 'safety' || role === 'verify' || role === 'open') return 'Day 0';
+  if (role === 'verify' || role === 'open') return 'Day 0';
   if (role === 'follow') return 'Day 1';
   if (role === 'hold') return `Days 0–${hold}`;
-  if (role === 'mid') return `Day ${Math.max(1, Math.round(hold / 2))}`;
-  if (role === 'weekly') return `Weekly ×${Math.max(1, Math.round(hold / 7))}`;
-  if (role === 'close' || role === 'exit') return `Day ${hold}`;
-  return 'each move';
+  if (role === 'weekly') return `Days 7–${hold}, weekly`;
+  return role === 'exit' ? `Days 0–${hold}` : `Day ${hold}`;
 }
 
 /** Count FARM / MARGINAL / SKIP at one deposit and drop share. Plan size uses each row's own deposit. */
@@ -630,71 +630,8 @@ function formatCompact(n: number): string {
   return `${sign}$${Math.round(v)}`;
 }
 
-function ageClause(age: number | null, hold: number): string {
-  if (age === null) return `The listing date is unknown; use the ${hold}-day hold for undated protocols.`;
-  const years = (age / DAYS_PER_YEAR).toFixed(1);
-  return `It has been listed ${age} days (${years} years) and records no token, so the hold is ${hold} days.`;
-}
-
-function chainNote(chains: readonly string[]): string {
-  if (chains.length <= 1) return '';
-  const rest = chains.slice(1, 4).join(', ');
-  const more = chains.length > 4 ? ` and ${chains.length - 4} more` : '';
-  return ` It also lists ${rest}${more}. Keep this probe on ${chains[0]} only.`;
-}
-
-interface Piece {
-  act: string;
-  cost: string;
-  time: string;
-}
-
-function piece(text: string, cost: string, time: string): Piece {
-  return { act: text, cost, time };
-}
-
 export function renderFarmStep(step: FarmStep): string {
-  let s = `${step.day}: ${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
-  if (s.length > 600) s = `${s.slice(0, 597)}...`;
-  if (s.length < 20) s = `${s} Recheck the position before leaving it.`;
-  return s;
-}
-
-function exitClause(tvl: number): string {
-  const pct = Math.round((1 - EXIT_TVL_FRACTION) * 100);
-  return ` Exit if TVL drops ${pct}% below ${formatCompact(tvl)} (trigger ${formatCompact(exitTriggerTvl(tvl))}).`;
-}
-
-/** Paid transactions the plan actually commits to, not the optional weekly check. */
-function gasTxCount(play: Playbook): number {
-  switch (play) {
-    case 'lending':
-      return 2;
-    case 'dex':
-      return 1;
-    case 'perps':
-      return 2;
-    case 'basis':
-      return 1;
-    case 'yield':
-      return 1;
-    case 'rwa':
-      return 1;
-    case 'staking':
-      return 1;
-    case 'bridge':
-      return 3;
-    case 'prediction':
-      return 2;
-    case 'launchpad':
-      return 1;
-    case 'insurance':
-      return 1;
-    case 'other':
-      return 2;
-    default:
-      return assertNever(play);
-  }
+  return `${step.day}: ${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
 }
 
 function setupMinutes(tvl: number, hold: number): number {
@@ -706,242 +643,90 @@ function setupMinutes(tvl: number, hold: number): number {
   return Math.min(55, minutes);
 }
 
-function weeksOf(hold: number): number {
-  return Math.max(1, Math.round(hold / 7));
+interface Operation {
+  role: Exclude<FarmRole, 'exit' | 'hold'>;
+  txs: number;
+  describe: (capital: number) => string;
 }
 
-function reviewMinutes(hold: number, tvl: number): number {
-  let minutes = 6 + Math.round(hold / 15);
-  if (tvl >= 250_000_000) minutes += 4;
-  return Math.min(25, minutes);
-}
-
-/** Allocate the existing active-work budget across the dated plan. Verification shares the
- * preflight, and actions without a dedicated allowance share setup time. Midpoint and exit
- * checks happen during the scheduled reviews; holding the deposit is elapsed time. */
-function activeMinutes(play: Playbook, tvl: number, hold: number): Record<FarmRole, number> {
-  const setup = setupMinutes(tvl, hold);
-  const preflight = Math.max(5, Math.round(setup / 3));
-  const verify = Math.floor(preflight / 2);
-  const shared = Math.floor(setup / 3);
-  const separateFollow = play !== 'launchpad' && play !== 'other';
-  const separateClose = play === 'lending' || play === 'perps';
-  const review = ['lending', 'perps', 'dex', 'bridge', 'rwa'].includes(play) ? reviewMinutes(hold, tvl) : 0;
-  return {
-    safety: preflight - verify, verify,
-    open: setup - (separateFollow ? 0 : shared) - (separateClose ? 0 : shared),
-    follow: separateFollow ? Math.max(8, Math.round(setup * 0.6)) : shared,
-    hold: 0, mid: 0, weekly: (review + 1) * weeksOf(hold),
-    close: separateClose ? Math.max(8, Math.round(setup * 0.5)) : shared,
-    exit: 0, log: 5,
-  };
-}
-
-interface FarmContext {
-  name: string;
-  category: string;
-  chains: string[];
-  chain: string;
-  tvl: number;
-  capital: number;
-  hold: number;
-  active: Record<FarmRole, number>;
-  gasUsd: number;
-  gasText: string;
-  verb: string;
-}
-
-function actionVerb(play: Playbook): string {
+function operations(p: SnapshotProtocol, chain: string, play: Playbook): Operation[] {
+  const at = p.name === chain ? `the ${chain} network` : `${p.name} on ${chain}`;
+  const open = (describe: Operation['describe']): Operation => ({ role: 'open', txs: 1, describe });
+  const follow = (describe: Operation['describe']): Operation => ({ role: 'follow', txs: 1, describe });
+  const review = (text: string): Operation => ({ role: 'weekly', txs: 0, describe: () => text });
+  const close = (text: string, txs = 1): Operation => ({ role: 'close', txs, describe: () => text });
   switch (play) {
     case 'lending':
-      return 'supply';
-    case 'dex':
-      return 'LP';
-    case 'perps':
-    case 'basis':
-    case 'prediction':
-      return 'trade';
-    case 'yield':
-    case 'launchpad':
-    case 'other':
-      return 'deposit';
-    case 'rwa':
-      return 'mint';
-    case 'staking':
-      return 'stake';
-    case 'bridge':
-      return 'bridge';
-    case 'insurance':
-      return 'buy';
-    default:
-      return assertNever(play);
-  }
-}
-
-function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
-  const { name, chain, capital, gasText, tvl } = ctx;
-  const setupMin = ctx.active.open;
-  const note = chainNote(ctx.chains);
-  const sized = `TVL on record is ${formatCompact(tvl)}, so this ${ctx.verb} uses ${dollars(capital)} and about ${setupMin} minutes on ${chain}.`;
-  const followMin = ctx.active.follow;
-  switch (play) {
-    case 'lending': {
-      const borrow = Math.max(10, Math.round(capital * 0.15));
       return [
-        piece(
-          `Supply ${dollars(capital)} of a liquid stablecoin to ${name} on ${chain}.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Borrow about ${dollars(borrow)} against that ${name} supply on ${chain} and keep the health factor above 2.0. Repay first if it prints under 1.8.`,
-          gasText,
-          `${followMin} minutes`,
-        ),
+        open(size => `Supply ${dollars(size)} to a collateral-enabled market at ${at}. Check the withdrawal liquidity before supplying.`),
+        follow(size => `Borrow at most ${dollars(Math.round(size * 0.15))} against the ${p.name} supply, and only if the quoted health factor stays above 2.0.`),
+        review(`Read the ${p.name} health factor and accrued debt. If health falls below 2.0, use the budgeted early close.`),
+        close(`Repay the ${p.name} debt, then withdraw the released collateral on ${chain}.`, 2),
       ];
-    }
     case 'dex':
       return [
-        piece(
-          `LP ${dollars(capital)} in ${name}'s deepest stablecoin pair on ${chain}. If the pool is concentrated, set the range about 10% either side of the price.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Rebalance that ${name} LP on ${chain} once if the price leaves the range. If it stays inside, leave the position and do not open a second pool.`,
-          `${gasText} if you rebalance, otherwise $0`,
-          `${followMin} minutes if you rebalance`,
-        ),
+        open(size => `Compare pool depth at ${at}. Supply a pair you already hold, worth ${dollars(size)} combined; skip if either side needs a swap.`),
+        review(`Read the two ${p.name} LP balances and fees. For a concentrated position, check whether the current price is still in range.`),
+        close(`Remove the ${p.name} liquidity on ${chain} and compare the two assets returned with the opening amounts.`),
       ];
     case 'perps':
       return [
-        piece(
-          `Deposit ${dollars(capital)} of stablecoin margin on ${name}, ${chain}, before any trade.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Trade one hedge on ${name} (${chain}) with notional near ${dollars(Math.round(capital / 2))}. Close it if margin health drops under 50%.`,
-          gasText,
-          `${followMin} minutes`,
-        ),
+        open(size => `Fund ${at} with ${dollars(size)} of margin after checking the liquidation schedule for its most liquid market.`),
+        follow(size => `Hedge existing exposure with at most ${dollars(Math.round(size / 2))} notional on ${p.name}; leave unused margin available.`),
+        review(`Read funding and liquidation distance for the ${p.name} hedge. Use the close if the hedge no longer offsets your spot position.`),
+        close(`Close the ${p.name} contract before withdrawing its margin on ${chain}.`, 2),
       ];
     case 'basis':
       return [
-        piece(
-          `Trade the ${name} basis the app marks delta-neutral, size ${dollars(capital)}, on ${chain}. Do not add a borrow loop.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Read the ${name} funding figure on ${chain} once at the open. If the app does not place the hedge, do not trade one by hand.`,
-          '$0 to read the figure',
-          `${followMin} minutes`,
-        ),
+        open(size => `Enter a hedged basis position worth ${dollars(size)} at ${at} only if both legs are opened together.`),
+        review(`Check the ${p.name} funding statement against the hedge cost; exit if the spread no longer covers fees.`),
+        close(`Redeem both legs of the ${p.name} basis position together on ${chain}.`),
       ];
     case 'yield':
       return [
-        piece(
-          `Deposit ${dollars(capital)} into the main ${name} vault on ${chain} and keep the share token in this wallet.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Leave that ${name} deposit on ${chain} as one vault. Do not deposit the shares into a second protocol during the ${ctx.hold}-day hold.`,
-          '$0',
-          `${followMin} minutes to confirm the share balance`,
-        ),
+        open(size => `Deposit ${dollars(size)} into a ${p.category ?? 'yield'} vault managed by ${at}. Record the shares issued per unit of the underlying.`),
+        close(`Redeem the ${p.name} vault shares on ${chain}. Compare underlying received per share to the opening quote.`),
       ];
     case 'rwa':
       return [
-        piece(
-          `If ${name} asks for an identity check, finish it with the issuer before you mint. ${sized}`,
-          '$0 on-chain for the check',
-          `${setupMin} active minutes; allow up to 3 days for issuer review`,
-        ),
-        piece(
-          `Mint ${dollars(capital)} of the ${name} claim on ${chain} and leave it in this wallet.${note}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${followMin} minutes after the check`,
-        ),
+        { role: 'verify', txs: 0, describe: () => `Read the ${p.name} issuer's eligibility and redemption terms. Start the holding period only after clearance.` },
+        open(size => `Once eligible, subscribe for ${dollars(size)} of the ${at} claim. Match units to the issuer's subscription price.`),
+        close(`Request redemption of the ${p.name} claim through its issuer. Settlement follows its dealing calendar.`),
       ];
     case 'staking':
       return [
-        piece(
-          `Stake ${dollars(capital)} through ${name} on ${chain} and keep the receipt in this wallet. Do not lend the receipt out.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Match the ${name} receipt on ${chain} to the stake, minus the gas just paid. If it does not match, unwind.`,
-          '$0 to read the balance',
-          `${followMin} minutes`,
-        ),
+        open(size => `Check the unbonding window at ${at}. Stake ${dollars(size)} only if that window fits the planned withdrawal.`),
+        close(`Start unbonding the ${p.name} stake on ${chain}; confirm the release date before treating capital as available.`),
       ];
     case 'bridge':
       return [
-        piece(
-          `Bridge ${dollars(capital)} of stablecoin through ${name} to ${chain}, then bridge the same amount back. Use only the page ${name} publishes. ${sized}`,
-          `${dollars(capital)} of capital and ${gasPhrase(ctx.gasUsd * 2, chain)} for the two bridge transactions`,
-          `${setupMin} active minutes, plus bridge settlement`,
-        ),
-        piece(
-          `On ${chain}, use the bridged ${name} balance in one swap or deposit the app itself offers, then stop.`,
-          gasText,
-          `${followMin} minutes`,
-        ),
+        open(size => `Bridge ${dollars(size)} through ${at} after checking the destination asset and the return quote.`),
+        close(`Return the bridged ${p.name} balance; compare the settled amount with the route quote.`),
       ];
     case 'prediction':
       return [
-        piece(
-          `Deposit ${dollars(capital)} on ${name}, ${chain}, before placing a trade.${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Trade one position in the most liquid ${name} market on ${chain}, at most ${dollars(Math.max(10, Math.round(capital * 0.2)))}. Do not open a second market.`,
-          gasText,
-          `${followMin} minutes`,
-        ),
+        open(size => `Fund ${at} with ${dollars(size)} only if a market's resolution date and withdrawal terms fit the hold.`),
+        follow(size => `Limit the ${p.name} outcome order to ${dollars(Math.round(size * 0.2))}; check its bid depth and resolution source first.`),
+        close(`Sell or redeem the ${p.name} outcome position and withdraw the remaining balance.`, 2),
       ];
     case 'launchpad':
       return [
-        piece(
-          `Deposit at most ${dollars(capital)} on ${name}'s live sale on ${chain}. If no sale is open in the app, send nothing. ${sized}`,
-          `${dollars(capital)} of capital and ${gasText} if a sale is live, otherwise $0`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Recheck the ${name} sale page on ${chain} over this ${ctx.hold}-day window. Do not fund an address from a reply.`,
-          '$0',
-          `${followMin} minutes`,
-        ),
+        open(size => `Cap a refundable subscription at ${at} at ${dollars(size)}. Skip if no sale is live or unused funds are locked.`),
+        close(`Withdraw the unfilled ${p.name} subscription on ${chain} and reconcile any allocation separately.`),
       ];
     case 'insurance':
       return [
-        piece(
-          `Buy ${dollars(capital)} of cover from ${name} on ${chain}, only for an asset this wallet already holds.${note} ${sized}`,
-          `${dollars(capital)} of premium capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Save the ${name} policy id on ${chain} and confirm the cover lasts at least ${ctx.hold} days.`,
-          '$0 to read the policy',
-          `${followMin} minutes`,
-        ),
+        open(size => `Check whether ${at} accepts underwriting deposits. Commit at most ${dollars(size)} only if the capital can be redeemed within the hold.`),
+        close(`Withdraw released ${p.name} underwriting capital; reconcile any claim reserve before starting another term.`),
       ];
     case 'other':
+      if (p.category === 'Chain') return [
+        open(size => `Use an app native to ${at} with a documented withdrawal. Cap funds placed on ${chain} at ${dollars(size)}; skip if the route needs an unbudgeted bridge.`),
+        close(`Withdraw the app balance to the same ${chain} wallet and confirm settlement in the network explorer.`),
+      ];
       return [
-        piece(
-          `Deposit ${dollars(capital)} into the primary ${name} contract on ${chain} (${ctx.category}).${note} ${sized}`,
-          `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
-        ),
-        piece(
-          `Take the receipt, a small swap, or a vote on ${name} (${chain}), one action only, then stop.`,
-          gasText,
-          `${followMin} minutes`,
-        ),
+        open(size => `Inspect the ${p.category ?? 'protocol'} route offered by ${at}. Use ${dollars(size)} only if the quoted operation has a reversible balance and a priced exit.`),
+        close(`Reverse the quoted ${p.name} operation and reconcile the ${chain} balance with the opening amount.`),
       ];
     default:
       return assertNever(play);
@@ -969,38 +754,30 @@ export interface FarmPlan {
   work_minutes: number;
 }
 
-export function farmPlan(p: SnapshotProtocol, age: number | null): FarmPlan {
-  return planAt(p, age, null).plan;
+const knownNetworks = new Set(Object.keys(GAS_CENTS));
+
+function executionChain(p: SnapshotProtocol, networks: ReadonlySet<string> = knownNetworks): string {
+  // A chain record can list its settlement network. Use its own name only when recognized as a network.
+  if (p.category === 'Chain' && networks.has(p.name)) return p.name;
+  return p.chains[0] ?? 'the network listed by the app';
 }
 
-export function buildFarmSteps(p: SnapshotProtocol, age: number | null, capital: number): FarmStep[] {
-  return planAt(p, age, capital).structured;
+export function farmPlan(p: SnapshotProtocol, age: number | null, chain = executionChain(p)): FarmPlan {
+  return planAt(p, age, null, chain).plan;
 }
 
-function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | null): { plan: FarmPlan; structured: FarmStep[] } {
+export function buildFarmSteps(p: SnapshotProtocol, age: number | null, capital: number, chain = executionChain(p)): FarmStep[] {
+  return planAt(p, age, capital, chain).structured;
+}
+
+function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | null, chain: string): { plan: FarmPlan; structured: FarmStep[] } {
   const play = playbookOf(p.category);
-  const chains = p.chains;
-  const primary = chains.length > 0 ? chains[0]! : 'the main chain';
-  let chain = primary;
-  let cents = gasCentsForChain(primary);
-  if (play === 'bridge' && chains.length > 0) {
-    for (const c of chains) {
-      const next = gasCentsForChain(c);
-      if (next > cents) {
-        cents = next;
-        chain = c;
-      }
-    }
-  }
-  const gasUsd = cents / 100;
-  const txs = gasTxCount(play);
+  const actions = operations(p, chain, play);
+  const txs = actions.reduce((sum, action) => sum + action.txs, 0);
+  const gasUsd = gasCentsForChain(chain) / 100;
   const hold = holdDays(age);
-  const weeks = weeksOf(hold);
-  const active = activeMinutes(play, p.tvl_usd, hold);
-  const reviewMin = active.weekly / weeks;
-  // The reserve includes the close and, for an LP, its optional rebalance. Show each once.
-  const reviewGas = round2(gasUsd * (weeks - 1 - (play === 'dex' ? 1 : 0)));
-  const gasTotal = round2(gasUsd * (txs + weeks));
+  const weeks = Math.max(1, Math.floor(hold / 7));
+  const gasTotal = round2(gasUsd * txs);
   const minDeposit = Math.max(50, Math.ceil(gasTotal / 0.02 / 10) * 10);
   const modelCapital = Math.max(capitalUsd(p.tvl_usd), minDeposit);
   const shown = stepCapital ?? modelCapital;
@@ -1009,48 +786,31 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
   const charge = round2((modelCapital * CAPITAL_APR * hold) / DAYS_PER_YEAR);
   const allIn = round2(gasTotal + fee + charge);
   const net = round2(-allIn);
-  const perHour = round2(net / (hold * 24));
   const breakeven = round6(allIn / modelCapital);
-  const gasText = gasPhrase(gasUsd, chain);
-  const reviewGasText = reviewGas > 0 ? `${gasPhrase(reviewGas, chain)} reserved across reviews` : '$0 for read-only reviews';
-  const verb = actionVerb(play);
-  const ctx: FarmContext = {
-    name: p.name,
-    category: p.category ?? 'Uncategorized',
-    chains,
-    chain,
-    tvl: p.tvl_usd,
-    capital: shown,
-    hold,
-    active,
-    gasUsd,
-    gasText,
-    verb,
-  };
-  const weekly = piece(
-    play === 'lending'
-      ? `Each week for ${weeks} weeks, read the health factor of the ${p.name} supply on ${chain}. Repay or add to the supply if it is under 2.0.`
-      : `Each week for ${weeks} weeks, confirm the ${verb} on ${p.name} (${chain}) is still open and the balance moved only by fees the app shows.`,
-    reviewGasText,
-    `${reviewMin} ${reviewMin === 1 ? 'minute' : 'minutes'} a week for ${weeks} weeks`,
-  );
-  const safety = piece(
-    `Use a fresh wallet for the ${p.name} ${verb} on ${chain}. Open the app from the protocol's own site, ignore links in replies, and never pay anyone to claim.`,
-    '$0',
-    `${active.safety} minutes`,
-  );
-  const actions = actionSteps(play, ctx);
-  const holdStep = piece(
-    `${ageClause(age, hold)} Leave the ${dollars(shown)} ${verb} on ${p.name} (${chain}) in place for that whole window.`,
-    `${dollars(shown)} held; $${round2(shown * rate).toFixed(2)} fees + $${round2(shown * CAPITAL_APR * hold / DAYS_PER_YEAR).toFixed(2)} T-bill`,
-    `${hold} days`,
-  );
-  const logStep = piece(
-    `Log the wallet, the open date, the ${dollars(shown)} ${verb} on ${chain}, and every hash. Over ${hold} days that is about ${txs + weeks} entries. Withdraw only from a page ${p.name} itself links, and pay nothing to claim.`,
-    '$0',
-    `${active.log} minutes to finish the log; weekly entries included in reviews`,
-  );
-  const structured = shapeSteps(play, [safety, actions[0]!, actions[1]!, holdStep, weekly, logStep], ctx);
+  const setup = setupMinutes(p.tvl_usd, hold);
+  const minutes = { open: setup, follow: Math.round(setup * 0.6), verify: 8, weekly: 6, close: Math.round(setup / 2) };
+  const hasReview = actions.some(a => a.role === 'weekly');
+  const checkMinutes = hasReview ? 0 : 2 * weeks;
+  let workMinutes = checkMinutes;
+  const structured: FarmStep[] = [];
+  for (const { role, txs, describe } of actions) {
+    if (role === 'close') structured.push({
+      role: 'exit', day: whenLabel('exit', hold),
+      act: `Check ${p.name} TVL each week. Exit if it drops ${Math.round((1 - EXIT_TVL_FRACTION) * 100)}% from ${formatCompact(p.tvl_usd)} to ${formatCompact(exitTriggerTvl(p.tvl_usd))}; bring the scheduled close forward.`,
+      cost: '$0', time: hasReview ? 'included in weekly reviews' : `${checkMinutes} minutes across ${weeks} checks`,
+    });
+    const weekly = role === 'weekly';
+    workMinutes += minutes[role] * (weekly ? weeks : 1);
+    structured.push({
+      role, day: whenLabel(role, hold), act: describe(shown), cost: txs ? gasPhrase(txs * gasUsd, chain) : '$0',
+      time: weekly ? `${minutes.weekly} minutes a week for ${weeks} weeks` : `${minutes[role]} minutes`,
+    });
+    if (role === 'open') structured.push({
+      role: 'hold', day: whenLabel('hold', hold), act: `Keep ${dollars(shown)} allocated to ${p.name} for ${hold} days unless the exit triggers.`,
+      cost: `${dollars(shown)} held; $${round2(shown * rate).toFixed(2)} fees + $${round2(shown * CAPITAL_APR * hold / DAYS_PER_YEAR).toFixed(2)} T-bill`,
+      time: `${hold} days`,
+    });
+  }
   const gasLabel = gasTotal < 0.1 ? 'under $0.10 gas' : gasTotal >= 10 || Number.isInteger(gasTotal) ? `~${dollars(gasTotal)} gas` : `~$${gasTotal.toFixed(2)} gas`;
   const beLabel = `${(breakeven * 100).toFixed(1)}% break-even`;
   const plan: FarmPlan = {
@@ -1068,75 +828,12 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
     fee_rate: rate,
     capital_charge_usd: charge,
     net_usd: net,
-    per_hour_usd: perHour,
+    per_hour_usd: round2(net / (workMinutes / 60)),
     breakeven,
     min_deposit_usd: minDeposit,
-    work_minutes: Object.values(active).reduce((sum, minutes) => sum + minutes, 0),
+    work_minutes: workMinutes,
   };
   return { plan, structured };
-}
-
-function roleOf(role: FarmRole, part: Piece, day: string): FarmStep {
-  return { role, day, act: part.act, cost: part.cost, time: part.time };
-}
-
-function closeText(play: Playbook, ctx: FarmContext): string {
-  switch (play) {
-    case 'lending':
-      return `On Day ${ctx.hold}, repay the ${ctx.name} borrow on ${ctx.chain} and withdraw the supply. Leave nothing in the protocol.`;
-    case 'perps':
-      return `On Day ${ctx.hold}, close the ${ctx.name} hedge on ${ctx.chain} and withdraw the margin. Leave nothing in the protocol.`;
-    case 'bridge':
-      return `On Day ${ctx.hold}, move the remaining ${ctx.name} balance back over the bridge you used and confirm it lands in this wallet.`;
-    case 'launchpad':
-      return `On Day ${ctx.hold}, withdraw any unfilled ${ctx.name} sale balance on ${ctx.chain} and keep only what the app actually filled.`;
-    default:
-      return `On Day ${ctx.hold}, close the ${ctx.name} position on ${ctx.chain} and withdraw the remaining balance. Leave nothing in the protocol.`;
-  }
-}
-
-function shapeSteps(play: Playbook, steps: readonly Piece[], ctx: FarmContext): FarmStep[] {
-  const [safetyPart, openPart, followPart, holdPart, weeklyPart, logPart] = steps;
-  const mid = Math.max(1, Math.round(ctx.hold / 2));
-  const safety = roleOf('safety', safetyPart!, 'Day 0');
-  const verify = roleOf(
-    'verify',
-    piece(
-      `Open ${ctx.name} from the protocol's own domain on ${ctx.chain} and check the contract address against the page it publishes. Do not approve a token or sign a message from a link in a reply.`,
-      '$0',
-      `${ctx.active.verify} minutes`,
-    ),
-    'Day 0',
-  );
-  const open = roleOf('open', openPart!, 'Day 0');
-  const follow = roleOf('follow', followPart!, 'Day 1');
-  const hold = roleOf('hold', holdPart!, `Days 0–${ctx.hold}`);
-  const midStep = roleOf(
-    'mid',
-    piece(
-      `Halfway through the ${ctx.hold}-day hold, re-read the ${ctx.name} position on ${ctx.chain}: balance, fees and the health of the pool. Change nothing unless a number the app shows has moved against you.`,
-      '$0',
-      'included in the nearest weekly review',
-    ),
-    `Day ${mid}`,
-  );
-  const weekly = roleOf('weekly', weeklyPart!, `Days 7–${ctx.hold}, weekly`);
-  const close = roleOf(
-    'close',
-    piece(closeText(play, ctx), ctx.gasText, `${ctx.active.close} minutes`),
-    `Day ${ctx.hold}`,
-  );
-  const exit = roleOf(
-    'exit',
-    piece(
-      `Exit rule: ${exitClause(ctx.tvl).trim()} Check at each scheduled review and before closing. Leave early if the trigger prints.`,
-      '$0 to check, the close transaction costs the gas already named',
-      'included in reviews and close',
-    ),
-    `Days 0–${ctx.hold}`,
-  );
-  const log = roleOf('log', logPart!, `Day ${ctx.hold}`);
-  return [safety, verify, open, follow, hold, midStep, weekly, close, exit, log];
 }
 
 function clipRatios(sorted: readonly number[]): number[] {
@@ -1370,6 +1067,7 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
   for (const p of extras) chosen.push(p);
 
   const median7 = medianChange(snapshot.protocols.map((p) => p.change_7d));
+  const networks = new Set(snapshot.protocols.flatMap(p => p.chains));
   const scored = chosen.map((p) => {
     const category = p.category ?? 'Uncategorized';
     const stats = byCategory.get(category) ?? fallback;
@@ -1386,7 +1084,7 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
     const implied = clampValue(launch * odds.p);
     const low = clampValue(Math.exp(log + held.evidence.residual_p25) * carry * odds.p);
     const high = clampValue(Math.exp(log + held.evidence.residual_p75) * carry * odds.p);
-    const farm = farmPlan(p, age);
+    const farm = farmPlan(p, age, executionChain(p, networks));
     const money = positionNet(implied, p.tvl_usd, farm.deposit_usd, DROP_SHARE, farm.gas_total_usd, farm.fee_rate, farm.hold_days, farm.work_minutes);
     const verdict = farmVerdict(money.net_usd, money.per_hour_usd);
     const plain = clampValue(p.tvl_usd * stats.multiple);
@@ -1524,8 +1222,8 @@ export function sizedPlans(snapshot: Snapshot, board: readonly BoardRow[]): Rada
     const protocol = byProtocol.get(row.slug);
     if (protocol === undefined) throw new Error(`token radar: no protocol for plan ${row.slug}`);
     plans[row.slug] = {
-      '1000': buildFarmSteps(protocol, row.age_days, 1000),
-      '10000': buildFarmSteps(protocol, row.age_days, 10000),
+      '1000': buildFarmSteps(protocol, row.age_days, 1000, row.primary_chain),
+      '10000': buildFarmSteps(protocol, row.age_days, 10000, row.primary_chain),
     };
   }
   return plans;
@@ -1626,7 +1324,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (!Number.isSafeInteger(row.implied_value_usd) || row.implied_value_usd < 1 || row.implied_value_usd > 1e14) {
       return `${row.slug} implied value ${row.implied_value_usd}`;
     }
-    if (row.farm_steps.length !== SETTINGS.plan_steps) return `${row.slug} has ${row.farm_steps.length} farm steps`;
+    if (row.farm_steps.length < SETTINGS.min_plan_steps || row.farm_steps.length > SETTINGS.max_plan_steps) return `${row.slug} has ${row.farm_steps.length} farm steps`;
     for (const text of row.farm_steps) {
       const trimmed = text.trim();
       if (trimmed.length < SETTINGS.min_step_chars || trimmed.length > SETTINGS.max_step_chars) return `${row.slug} farm step length ${trimmed.length}`;

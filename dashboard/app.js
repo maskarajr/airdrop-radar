@@ -338,7 +338,7 @@
       [ranks, 'Ranks ' + rows[0].rank + '–' + rows.at(-1).rank],
       [order, 'Values never rise'],
       [counted.watch === DATA.watchlist.length, 'Watchlist ' + counted.watch + '/' + DATA.watchlist.length],
-      [minSteps === rules.plan_steps && maxSteps === rules.plan_steps && shortest >= rules.min_step_chars && longest <= rules.max_step_chars,
+      [minSteps >= rules.min_plan_steps && maxSteps <= rules.max_plan_steps && shortest >= rules.min_step_chars && longest <= rules.max_step_chars,
         'Board steps ' + (minSteps === maxSteps ? minSteps : minSteps + '–' + maxSteps) + ' · ' + shortest + '–' + longest + ' characters'],
       [total === DATA.counts.protocols, 'Ledger ' + total + '/' + DATA.counts.protocols],
       [counted.recomputed === rows.length, counted.recomputed + '/' + rows.length + ' recomputed'],
@@ -644,7 +644,10 @@
         var cell = economicsAt(row, size, share);
         var v = verdictOf(cell.net, cell.perHour);
         var on = dep === size && state.share === share;
-        return h('td', { class: on ? 'on' : '' }, [money(cell.net), ' ', pill(v)]);
+        return h('td', { class: on ? 'on' : '' }, [h('button', { type: 'button', 'aria-pressed': on,
+          'aria-label': depositLabel(size) + ' at ' + pct(share) + ': ' + money(cell.net) + ' ' + v,
+          onclick: function () { state.deposit = String(size); state.share = share; render(); },
+        }, [money(cell.net), ' ', pill(v)])]);
       });
       return h('tr', null, [h('th', { text: pct(share) })].concat(cells));
     });
@@ -709,21 +712,19 @@
           peers(row),
         ]),
         ]),
+        h('div', { class: 'detail-left' }, [
         h('section', { class: 'panel plan-panel' }, [
           h('h3', null, ['Plan ', fn('farmPlan()')]),
           stepList(row, dep),
         ]),
-      ]),
-      h('div', { class: 'detail-grid below' }, [
         h('section', { class: 'panel' }, [
-          h('h3', { text: 'Verdict at this deposit and drop share' }),
-          h('p', { class: 'muted' }, [money(dep) + ' · ' + pct(state.share) + ' · ', pill(verdict)]),
+          h('h3', { text: 'Verdict by drop share and deposit' }),
           h('table', { class: 'grid3' }, [
             h('thead', null, [h('tr', null, [h('th', { text: 'Drop share' })].concat(rules.deposits_usd.map(function (size) { return h('th', { text: depositLabel(size) }); })))]),
             h('tbody', null, gridRows),
           ]),
         ]),
-        h('section', { class: 'panel span2' }, [
+        h('section', { class: 'panel' }, [
           h('h3', { text: 'Net at the selected size' }),
           h('dl', null, [
             h('dt', { text: 'Modelled drop' }), h('dd', { text: money(econ.drop) }),
@@ -734,6 +735,7 @@
             h('dt', { text: 'Net/hour' }), h('dd', { text: money(econ.perHour) }),
             h('dt', { text: 'Verdict' }), h('dd', null, [pill(verdict)]),
           ]),
+        ]),
         ]),
       ]),
     ]);
