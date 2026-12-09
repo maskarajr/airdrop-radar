@@ -6,7 +6,7 @@
 // a and b are the held-out log-log fit on tokens that already trade. The carry is one more week of
 // 7-day change, net of the snapshot median, clamped to ±25%. Rank follows the product.
 
-import { buildHeldout, DAYS_PER_YEAR, MIDDLE_HALF, type Evidence, type OddsScore } from './heldout.ts';
+import { buildHeldout, DAYS_PER_YEAR, MIDDLE_HALF, TVL_BANDS, type Evidence, type OddsScore } from './heldout.ts';
 import { mulberry32 } from './random.ts';
 import type { Snapshot, SnapshotProtocol } from './types.ts';
 
@@ -94,10 +94,7 @@ const SETTINGS = {
   max_plan_steps: 12,
   min_step_chars: 20,
   max_step_chars: 600,
-  tvl_bands: [
-    { min: 0, label: 'Under $100M' }, { min: 1e8, label: '$100–250M' },
-    { min: 2.5e8, label: '$250M–1B' }, { min: 1e9, label: '$1B and over' },
-  ],
+  tvl_bands: TVL_BANDS,
 } as const;
 
 export const METHOD = {
@@ -512,7 +509,7 @@ export function exitTriggerTvl(tvl: number): number {
   return Math.round(tvl * EXIT_TVL_FRACTION);
 }
 
-export type FarmRole = 'verify' | 'open' | 'follow' | 'hold' | 'weekly' | 'close' | 'exit';
+export type FarmRole = 'safety' | 'verify' | 'open' | 'follow' | 'hold' | 'mid' | 'weekly' | 'close' | 'exit' | 'log';
 
 export interface FarmStep {
   role: FarmRole;
@@ -533,9 +530,10 @@ export function recomputedLabel(have: number, total: number): string {
 
 export function whenLabel(role: FarmRole, hold: number, day?: string): string {
   if (day !== undefined) return day;
-  if (role === 'verify' || role === 'open') return 'Day 0';
+  if (role === 'safety' || role === 'verify' || role === 'open') return 'Day 0';
   if (role === 'follow') return 'Day 1';
   if (role === 'hold') return `Days 0–${hold}`;
+  if (role === 'mid') return `Day ${Math.ceil(hold / 2)}`;
   if (role === 'weekly') return `Days 7–${hold}, weekly`;
   return role === 'exit' ? `Days 0–${hold}` : `Day ${hold}`;
 }
@@ -653,6 +651,7 @@ function operations(p: SnapshotProtocol, chain: string, play: Playbook): Operati
   const at = p.name === chain ? `the ${chain} network` : `${p.name} on ${chain}`;
   const open = (describe: Operation['describe']): Operation => ({ role: 'open', txs: 1, describe });
   const follow = (describe: Operation['describe']): Operation => ({ role: 'follow', txs: 1, describe });
+  const midpoint = (text: string): Operation => ({ role: 'mid', txs: 0, describe: () => text });
   const review = (text: string): Operation => ({ role: 'weekly', txs: 0, describe: () => text });
   const close = (text: string, txs = 1): Operation => ({ role: 'close', txs, describe: () => text });
   switch (play) {
@@ -685,21 +684,25 @@ function operations(p: SnapshotProtocol, chain: string, play: Playbook): Operati
     case 'yield':
       if (p.category?.toLowerCase().includes('index')) return [
         open(size => `Check issue and redemption quotes for the index at ${at}. Issue up to ${dollars(size)} in units only if you already hold the required basket.`),
+        midpoint(`Preview redemption of your ${p.name} units without submitting. Compare the component amounts per unit with the basket you supplied.`),
         close(`Redeem the ${p.name} index units on ${chain} for their component assets. Compare each amount received with the redemption quote.`),
       ];
       return [
         open(size => `Deposit ${dollars(size)} into a ${p.category ?? 'yield'} vault managed by ${at}. Record the shares issued per unit of the underlying.`),
+        midpoint(`Preview a withdrawal of your ${p.name} shares. Check how much underlying is available now and whether the rest would enter a queue.`),
         close(`Redeem the ${p.name} vault shares on ${chain}. Compare underlying received per share to the opening quote.`),
       ];
     case 'rwa':
       return [
         { role: 'verify', txs: 0, describe: () => `Read the ${p.name} issuer's eligibility and redemption terms. Start the holding period only after clearance.` },
         open(size => `Once eligible, subscribe for ${dollars(size)} of the ${at} claim. Match units to the issuer's subscription price.`),
+        midpoint(`Check the ${p.name} dealing calendar for the next redemption cutoff. If waiting until the planned close would miss it, bring the request forward.`),
         close(`Request redemption of the ${p.name} claim through its issuer. Settlement follows its dealing calendar.`),
       ];
     case 'staking':
       return [
         open(size => `Check the unbonding window at ${at}. Stake ${dollars(size)} only if that window fits the planned withdrawal.`),
+        midpoint(`Read the ${p.name} staked balance and current unbonding delay. Note the earliest date the wallet could spend the proceeds.`),
         close(`Start unbonding the ${p.name} stake on ${chain}; confirm the release date before treating capital as available.`),
       ];
     case 'bridge':
@@ -716,11 +719,13 @@ function operations(p: SnapshotProtocol, chain: string, play: Playbook): Operati
     case 'launchpad':
       return [
         open(size => `Cap a refundable subscription at ${at} at ${dollars(size)}. Skip if no sale is live or unused funds are locked.`),
+        midpoint(`Read the ${p.name} allocation notice. Separate the filled amount from the refundable balance and record the refund window.`),
         close(`Withdraw the unfilled ${p.name} subscription on ${chain} and reconcile any allocation separately.`),
       ];
     case 'insurance':
       return [
         open(size => `Check whether ${at} accepts underwriting deposits. Commit at most ${dollars(size)} only if the capital can be redeemed within the hold.`),
+        midpoint(`Read the ${p.name} reserve statement. Separate capital reserved for open claims from capital available to withdraw.`),
         close(`Withdraw released ${p.name} underwriting capital; reconcile any claim reserve before starting another term.`),
       ];
     case 'other':
@@ -776,7 +781,11 @@ export function buildFarmSteps(p: SnapshotProtocol, age: number | null, capital:
 
 function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | null, chain: string): { plan: FarmPlan; structured: FarmStep[] } {
   const play = playbookOf(p.category);
-  const actions = operations(p, chain, play);
+  const actions: Operation[] = [
+    { role: 'safety', txs: 0, describe: () => `Use a fresh wallet on ${chain}. Match the ${p.name} app and contract to its official docs; proceed only if the assets and gas are already in the wallet.` },
+    ...operations(p, chain, play),
+    { role: 'log', txs: 0, describe: () => `Save the ${p.name} receipts. Reconcile the ${chain} wallet balance with deposits, withdrawals and fees. Never pay to claim.` },
+  ];
   const txs = actions.reduce((sum, action) => sum + action.txs, 0);
   const gasUsd = gasCentsForChain(chain) / 100;
   const hold = holdDays(age);
@@ -792,7 +801,10 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
   const net = round2(-allIn);
   const breakeven = round6(allIn / modelCapital);
   const setup = setupMinutes(p.tvl_usd, hold);
-  const minutes = { open: setup, follow: Math.round(setup * 0.6), verify: 8, weekly: 6, close: Math.round(setup / 2) };
+  // Break the wallet check out of setup and the receipt log out of the close; count each minute once.
+  const safety = 5, log = 3;
+  const minutes = { safety, verify: 8, open: setup - safety, follow: Math.round(setup * 0.6),
+    mid: 4, weekly: 6, close: Math.round(setup / 2) - log, log };
   const hasReview = actions.some(a => a.role === 'weekly');
   const checkMinutes = hasReview ? 0 : 2 * weeks;
   let workMinutes = checkMinutes;

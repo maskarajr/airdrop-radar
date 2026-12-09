@@ -81,7 +81,7 @@ export interface OddsTerm {
   auc: number;
   fold_brier: number;
   fold_auc: number;
-  /** True only when the term is in the model that ships. */
+  /** Passed the two-split comparison at this rung; a later rung can supersede it. */
   kept: boolean;
 }
 
@@ -144,7 +144,7 @@ export interface Evidence {
   kind: 'ols' | 'huber' | 'category-median';
   baseline_multiples: Record<string, number>;
   odds_terms: OddsTerm[];
-  growth_walk: { cutoff: string; train: number; test: number; without: number; with: number } | null;
+  growth_walk: { cutoff: string; train: number; test: number; without: number; with: number; within_noise: boolean } | null;
   odds_bootstrap: {
     refits: number;
     seed: number;
@@ -479,12 +479,16 @@ export function growthBand(change: number | null): string {
   return 'up';
 }
 
+export const TVL_BANDS = [
+  { min: 0, key: 'under-50m', label: 'Under $50M' },
+  { min: 50_000_000, key: '50-100m', label: '$50–100M' },
+  { min: 100_000_000, key: '100-250m', label: '$100–250M' },
+  { min: 250_000_000, key: '250m-1b', label: '$250M–1B' },
+  { min: 1_000_000_000, key: 'over-1b', label: '$1B and over' },
+] as const;
+
 export function tvlBand(tvl: number): string {
-  if (tvl < 50_000_000) return 'under-50m';
-  if (tvl < 100_000_000) return '50-100m';
-  if (tvl < 250_000_000) return '100-250m';
-  if (tvl < 1_000_000_000) return '250m-1b';
-  return 'over-1b';
+  return (TVL_BANDS.findLast(band => tvl >= band.min) ?? TVL_BANDS[0]).key;
 }
 
 function flatLoo(obs: Obs[]): { median: number; mean: number } {
@@ -626,8 +630,14 @@ function growthWalk(rows: OddsRow[]): Evidence['growth_walk'] {
   const { train, test, cutoff } = walkSplit(rows);
   if (!test.length) return null;
   const ys = test.map(r => r.y);
-  const score = (growth: boolean) => round4(brier(logisticPredictor(train, test, { age: true, tvl: true, category: true, growth }), ys));
-  return { cutoff, train: train.length, test: test.length, without: score(false), with: score(true) };
+  const predict = (growth: boolean) => logisticPredictor(train, test, { age: true, tvl: true, category: true, growth });
+  const without = predict(false), withGrowth = predict(true);
+  // Compare squared errors on the same later listings; use the paired standard error of the mean difference.
+  const diffs = ys.map((y, i) => (withGrowth[i]! - y) ** 2 - (without[i]! - y) ** 2);
+  const delta = mean(diffs), n = diffs.length;
+  const sumSquares = diffs.reduce((sum, d) => sum + (d - delta) ** 2, 0);
+  return { cutoff, train: train.length, test: n, without: round4(brier(without, ys)), with: round4(brier(withGrowth, ys)),
+    within_noise: n > 1 && Math.abs(delta) <= 1.96 * Math.sqrt(sumSquares / (n * (n - 1))) };
 }
 
 function fitHierarchy(train: readonly OddsRow[]) {

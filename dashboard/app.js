@@ -264,7 +264,6 @@
   function termTable(compact) {
     var ev = DATA.evidence;
     var fold = ev.odds_model.folds + '-fold';
-    var oddsRows = ev.odds_terms.filter(term => !compact || term.kind !== 'logistic' || term.shipped);
     var fit = h('table', null, [
       h('caption', { text: 'Value miss · ' + times(ev.flat.median) + ' flat · ' + Math.round(ev.band_coverage * 100) + '% inside band. Keep only if both median misses fall vs the last kept model (start: category median ' + times(ev.baseline.median) + ' / ' + times(ev.baseline.walk_median) + ').' }),
       tableHead(['Value term', 'Status', 'LOO', 'Walk'], 2),
@@ -278,11 +277,11 @@
       })),
     ]);
     var ladder = h('table', { class: 'odds-tests' }, [
-      h('caption', { text: 'Token record · ' + (DATA.odds.train + DATA.odds.test) + ' eligible · ' + fitCoverage() + '. Keep a term when it does not raise even/odd Brier and does not raise ' + fold + ' Brier.' }),
-      tableHead(['Odds model', 'Status', 'Even/odd Brier', 'AUC', fold + ' Brier', 'AUC'], 2),
-      h('tbody', null, oddsRows.map(function (term) {
+      h('caption', { text: 'Token record · ' + (DATA.odds.train + DATA.odds.test) + ' eligible · ' + fitCoverage() + '. Keep a rung if neither even/odd nor ' + fold + ' Brier rises. Logistic terms are cumulative.' }),
+      tableHead(['Odds ladder', 'Status', 'Even/odd Brier', 'AUC', fold + ' Brier', 'AUC'], 2),
+      h('tbody', null, ev.odds_terms.map(function (term) {
         return h('tr', null, [
-          h('td', { text: compact && term.kind === 'logistic' ? 'Ridge logistic' : term.term }),
+          h('td', { text: term.term }),
           h('td', { text: termStatus(term) }),
           ...[term.brier, term.auc, term.fold_brier, term.fold_auc].map(v => h('td', { class: 'num', text: v.toFixed(3) })),
         ]);
@@ -298,13 +297,11 @@
       })),
     ]);
     var walk = ev.growth_walk;
-    var growth = walk && (compact && ev.odds_model.features.includes('change_7d')
-      ? `Growth kept: walk-forward Brier ${walk.without.toFixed(4)}→${walk.with.toFixed(4)} on ${walk.test} later listings (small, within noise).`
-      : 'Growth selection is random-split only: ' + (walk.with > walk.without ? 'fails walk-forward' : 'passes walk-forward') +
-        ' (' + walk.without.toFixed(4) + ' → ' + walk.with.toFixed(4) + ' Brier on ' + walk.test + ' listings after ' + walk.cutoff + ').');
-    var notes = boot && h('div', { class: 'term-notes' }, [
-      boot.terms.some(t => t.feature === 'change_7d' && t.sign < 0) && h('div', { text: 'Signs describe the snapshot, not a cause: growth (-) comes from post-token price moves, while the value carry uses +7d growth.' }),
-      h('div', { text: [growth, boot.terms.some(t => t.feature === 'age_unknown' && t.sign > 0) && 'Undated pre-token rows get high odds: a missing-date artifact.'].filter(Boolean).join(' ') }),
+    var kept = ev.odds_model.features.includes('change_7d');
+    var growth = walk && `Growth ${kept ? 'kept' : 'not kept'}: walk-forward Brier ${walk.without.toFixed(4)}→${walk.with.toFixed(4)} on ${walk.test} later listings${walk.within_noise ? ' (within noise)' : ''}.`;
+    var notes = (boot || walk) && h('div', { class: 'term-notes' }, [
+      boot?.terms.some(t => t.feature === 'change_7d' && t.sign < 0) && h('div', { text: 'Signs describe the snapshot, not a cause: growth (-) comes from post-token price moves, while the value carry uses +7d growth.' }),
+      h('div', { text: [growth, boot?.terms.some(t => t.feature === 'age_unknown' && t.sign > 0) && 'Undated pre-token rows get high odds: a missing-date artifact.'].filter(Boolean).join(' ') }),
     ]);
     return h('section', { class: 'terms' + (compact ? ' cover-evidence' : '') + (boot ? ' with-signs' : '') }, [fit, ladder, signs, notes]);
   }
@@ -312,7 +309,7 @@
   function termStatus(term) {
     if (term.loo_median === null || term.walk_median === null) return 'unscored';
     if (term.kind === 'base') return 'baseline';
-    if (term.shipped) return 'shipped';
+    if (term.shipped) return term.kept ? 'kept, shipped' : 'shipped fallback';
     return term.kept ? 'kept' : 'tested, not kept';
   }
 

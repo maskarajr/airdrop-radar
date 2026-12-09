@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import RadarModel from '../dashboard/0-model.js';
-import { chooseOdds, tvlBand, yearBand } from '../lib/heldout.ts';
+import { buildHeldout, chooseOdds, tvlBand, yearBand } from '../lib/heldout.ts';
 import {
+  ageDays,
   buildFarmSteps,
   farmPlan,
+  isComparable,
   isOddsEligible,
+  isPreToken,
+  playbookOf,
   positionNet,
   recomputedLabel,
   renderFarmStep,
@@ -57,7 +61,13 @@ test('dated steps follow the position and the TVL exit has its own read-only ste
   const hold = lending.find((s) => s.role === 'hold');
   const exit = lending.find((s) => s.role === 'exit');
   const close = lending.find((s) => s.role === 'close');
-  assert.equal(lending.length, 6);
+  assert.equal(lending.length, 8);
+  assert.equal(lending[0]!.role, 'safety');
+  assert.match(lending[0]!.act, /use a fresh wallet/i);
+  assert.equal(lending[0]!.cost, '$0');
+  assert.equal(lending.at(-1)!.role, 'log');
+  assert.match(lending.at(-1)!.act, /never pay to claim/i);
+  assert.equal(lending.at(-1)!.cost, '$0');
   assert.ok(hold && exit && close);
   assert.equal(whenLabel(hold.role, 30, hold.day), 'Days 0–30');
   assert.match(exit.act, /drops 30%/);
@@ -72,7 +82,7 @@ test('dated steps follow the position and the TVL exit has its own read-only ste
   }
 
   const dex = buildFarmSteps(protocol('Dexs', 'Test Dex'), age, 10_000);
-  assert.equal(dex.length, 5);
+  assert.equal(dex.length, 7);
   assert.ok(dex.find((s) => s.role === 'close'));
   assert.match(dex.find((s) => s.role === 'exit')!.act, /drops 30%/);
   assert.equal(dex.find((s) => s.role === 'weekly')!.cost, '$0');
@@ -90,6 +100,10 @@ test('Indexes use basket issuance and redemption; Dexs use pool liquidity', () =
   const steps = buildFarmSteps(index, 400, 1_000);
   assert.equal(farmPlan(index, 400).playbook, 'yield');
   assert.match(steps.find(s => s.role === 'open')!.act, /Issue up to \$1,000 in units/);
+  const mid = steps.find(s => s.role === 'mid');
+  assert.ok(mid);
+  assert.deepEqual([mid.day, mid.cost, mid.time], ['Day 15', '$0', '4 minutes']);
+  assert.match(mid.act, /component amounts per unit/);
   assert.match(steps.find(s => s.role === 'close')!.act, /component assets/);
   assert.equal(farmPlan(protocol('Dexs', 'Test Exchange'), 400).playbook, 'dex');
 });
@@ -118,7 +132,7 @@ test('chooseOdds ships logistic age when age separates records within a single y
   const [, hierarchy, age, , growth] = choice.terms;
   assert.ok(age && hierarchy && growth);
   assert.ok(age.brier < hierarchy.brier && age.fold_brier < hierarchy.fold_brier);
-  assert.deepEqual(choice.terms.map(term => term.kept), [false, false, true, true, true]);
+  assert.deepEqual(choice.terms.map(term => term.kept), [false, true, true, true, true]);
   assert.deepEqual(choice.terms.filter(term => term.shipped), [growth]);
   assert.equal(choice.score.brier, growth.brier);
 });
@@ -132,6 +146,29 @@ test('chooseOdds stops at the first rejection and serves the age-band hierarchy'
   assert.equal(rejected.kept, false);
   assert.ok(rejected.brier > hierarchy.brier && rejected.fold_brier > hierarchy.fold_brier);
   assert.equal(choice.score.fold_brier, hierarchy.fold_brier);
+});
+
+test('served logistic odds leave out only the fitted slug, including its own token label', () => {
+  const asOf = '2025-01-01';
+  const protocols = ageCohorts([[30, 0], [310, 1]]).map(r => ({
+    ...protocol('Lending', 'Test Lend'), slug: r.slug, listed_at: r.y ? '2024-02-26' : '2024-12-02',
+    symbol: r.y ? 'LEND' : null, mcap_usd: r.y ? 10_000_000 : null,
+  }));
+  const held = buildHeldout(protocols, asOf, { playbookOf, ageDays, isComparable, isPreToken, isOddsEligible });
+  const fit = held.evidence.odds_model;
+  assert.equal(fit.kind, 'logistic');
+  assert.ok(fit.features.includes('peer_rate'));
+  for (const y of [0, 1]) {
+    const member = protocols.find(p => Number(!isPreToken(p)) === y)!;
+    const row = { y, category: 'Lending', age: ageDays(asOf, member.listed_at), change: member.change_7d, tvl: member.tvl_usd };
+    // Independent count: remove the actual record before scoring, without using the leaveOut switch.
+    const peers = protocols.filter(p => p.slug !== member.slug);
+    const others = { ...fit, category_counts: { Lending: { k: peers.filter(p => !isPreToken(p)).length, n: peers.length } } };
+    const score = (model: typeof fit) => Number(RadarModel.oddsProbability(model, row, false).toFixed(6));
+    assert.notEqual(score(others), score(fit));
+    assert.equal(held.oddsFor(member).p, score(others));
+    assert.equal(held.oddsFor({ ...member, slug: 'unseen' }).p, score(fit));
+  }
 });
 
 test('isOddsEligible admits positive-TVL peers of either label and applies the name and category exclusions', () => {

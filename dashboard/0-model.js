@@ -123,7 +123,7 @@ const RadarModel = (() => {
     let best = score(rows, hierarchyPredictor), bestMask = null;
     const terms = [
       { kind: 'base', term: 'base rate', ...base, kept: false },
-      { kind: 'hierarchy', term: 'years > category', ...best, kept: false },
+      { kind: 'hierarchy', term: 'years > category', ...best, kept: improves(best, base) },
     ];
     for (const [term, tvl, growth] of [['listing age + peer record', false, false], ['+ ln TVL', true, false], ['+ 7-day growth', true, true]]) {
       const mask = { tvl, growth, age: true, category: true };
@@ -134,8 +134,9 @@ const RadarModel = (() => {
       best = line;
       bestMask = mask;
     }
-    if (!bestMask) terms[1].kept = true;
-    terms.findLast(term => term.kept).shipped = true;
+    // Without an accepted logistic rung, the hierarchy is the serving fallback.
+    const shipped = terms.findLast(term => term.kept) ?? terms[1];
+    shipped.shipped = true;
     return { score: best, mask: bestMask, terms };
   }
 

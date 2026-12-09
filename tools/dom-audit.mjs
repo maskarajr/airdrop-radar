@@ -107,7 +107,9 @@ function planBudgets() {
     for (const deposit of rules.deposits_usd) {
       const steps = d.plans[row.slug][deposit];
       const where = `${row.slug} at $${deposit}`;
-      if (steps.length < 3 || steps.length > 12 || steps.length !== row.farm_steps.length) return { error: `${where}: step count` };
+      if (steps.length < 6 || steps.length > 10 || steps.length !== row.farm_steps.length) return { error: `${where}: step count` };
+      if (steps[0].role !== 'safety' || !/use a fresh wallet/i.test(steps[0].act) ||
+          !steps.some(s => /never pay to claim/i.test(s.act))) return { error: `${where}: missing wallet or claim check` };
       let gas = 0, minutes = 0;
       for (const step of steps) {
         const line = `${step.day}: ${step.act} Cost: ${step.cost}. Time: ${step.time}.`;
@@ -118,7 +120,7 @@ function planBudgets() {
         }
         const tx = step.cost.match(/\$([\d.]+) gas/);
         if (tx) gas += cents(Number(tx[1]));
-        if (['weekly', 'exit', 'verify'].includes(step.role) && step.cost !== '$0') return { error: `${where}: paid read` };
+        if (['safety', 'verify', 'mid', 'weekly', 'exit', 'log'].includes(step.role) && step.cost !== '$0') return { error: `${where}: paid read` };
         if (step.role === 'hold') {
           const cost = step.cost.match(/^\$([\d,]+) held; \$([\d.]+) fees \+ \$([\d.]+) T-bill$/);
           if (!cost || Number(cost[1].replaceAll(',', '')) !== deposit || cents(Number(cost[2])) !== cents(deposit * row.fee_rate) ||
@@ -138,6 +140,41 @@ function planBudgets() {
     }
   }
   return { detail: `${plans} plans, ${shortest}–${longest} characters; gas, fees, T-bill and active minutes` };
+}
+
+function growthBoundaries() {
+  const cases = [
+    [-999.001, '<-999%'], [-999, '-999.0%'], [-998.9, '-998.9%'],
+    [998.9, '+998.9%'], [999, '+999.0%'], [999.001, '>999%'], [0, '0.0%'], [null, '—'],
+  ];
+  const sample = window.RADAR.rows.slice(0, cases.length);
+  const original = sample.map(r => r.change_7d);
+  try {
+    sample.forEach((r, i) => { r.change_7d = cases[i][0]; });
+    document.getElementById('reset').click();
+    const rows = document.querySelectorAll('table.board tr.row');
+    return cases.every(([value, label], i) => {
+      const cell = rows[sample[i].rank - 1].cells[6];
+      const title = value === null ? null : (value > 0 ? '+' : '') + value + '%';
+      return cell.textContent === label && cell.getAttribute('title') === title;
+    });
+  } finally {
+    sample.forEach((r, i) => { r.change_7d = original[i]; });
+    document.getElementById('reset').click();
+  }
+}
+
+function tvlBandFilter() {
+  for (const [label, min, max] of [['Under $50M', 0, 50e6], ['$50–100M', 50e6, 100e6]]) {
+    const select = document.getElementById('band');
+    select.value = label;
+    if (select.value !== label) return `missing ${label}`;
+    select.dispatchEvent(new Event('change'));
+    const ranks = Array.from(document.querySelectorAll('table.board tr.row'), tr => Number(tr.cells[1].firstChild.textContent));
+    const expected = window.RADAR.rows.filter(r => r.tvl_usd >= min && r.tvl_usd < max).map(r => r.rank);
+    if (ranks.join() !== expected.join()) return `${label}: expected ${expected.length} rows, got ${ranks.length}`;
+  }
+  return '';
 }
 
 let ws;
@@ -242,11 +279,14 @@ try {
         });
       })()`);
       report('extreme-growth', extremes, 'capped board label, full snapshot value in tooltip');
+      report('growth-boundaries', await evalJs(`(${growthBoundaries})()`), 'labels and tooltips below, at and beyond ±999%');
       const budgets = await evalJs(`(${planBudgets})()`);
       report('plan-budgets', !budgets.error, budgets.error || budgets.detail);
       const geom = await evalJs(GEOM);
       report('first-row', geom.top <= 700, String(geom.top));
       report('rows-20', geom.full >= 20, String(geom.full));
+      const bandError = await evalJs(`(${tvlBandFilter})()`);
+      report('tvl-band-filter', !bandError, bandError || 'under $50M and $50–100M match the board ranks');
     }
     if (name === 'detail') {
       const gaps = await evalJs(GAPS);

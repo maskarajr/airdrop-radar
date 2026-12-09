@@ -46,6 +46,27 @@ function stepCheck(d, text) {
     text.includes('Board steps ' + count + ' · ' + Math.min(...lengths) + '–' + Math.max(...lengths) + ' characters');
 }
 
+function coverOdds(d) {
+  const ev = d.evidence, terms = ev.odds_terms;
+  const rows = document.querySelectorAll('.cover-evidence .odds-tests tbody tr');
+  const walk = ev.growth_walk;
+  if (walk) {
+    const status = ev.odds_model.features.includes('change_7d') ? 'kept' : 'not kept';
+    const suffix = walk.within_noise ? ' (within noise)' : '';
+    const growth = `Growth ${status}: walk-forward Brier ${walk.without.toFixed(4)}→${walk.with.toFixed(4)} on ${walk.test} later listings${suffix}.`;
+    if (!document.querySelector('.cover-evidence .term-notes')?.textContent.includes(growth)) return false;
+  }
+  return rows.length === terms.length && terms.every((term, i) => {
+    const cells = rows[i].cells, prev = terms[i - 1];
+    const kept = i > 0 && term.brier <= prev.brier && term.fold_brier <= prev.fold_brier;
+    let status = kept ? 'kept' : 'tested, not kept';
+    if (term.shipped) status = kept ? 'kept, shipped' : 'shipped fallback';
+    if (i === 0) status = 'baseline';
+    return term.kept === kept && cells[0].textContent === term.term && cells[1].textContent === status &&
+      ['brier', 'auc', 'fold_brier', 'fold_auc'].every((key, j) => cells[j + 2].textContent === term[key].toFixed(3));
+  });
+}
+
 export const boardAssert = `(() => {
   var d = window.RADAR;
   var have = {};
@@ -72,12 +93,7 @@ export const boardAssert = `(() => {
     caption.startsWith('#' + first.rank + ' ' + first.name + ' · ' + cells[10].firstElementChild.textContent + ' implied.') &&
     caption.includes('Default $' + d.default_deposit_usd / 1000 + 'k / ' + Number((d.settings.default_share * 100).toFixed(2)) + '%') &&
     Object.keys(tally).every(v => pills.filter(p => p === v).length === tally[v] && document.querySelector('[data-verdict="' + v + '"]').textContent === v + ' ' + tally[v] && caption.includes(tally[v] + ' ' + v));
-  var models = ev.odds_terms.filter(t => t.kind !== 'logistic' || t.shipped);
-  var oddsRows = Array.from(document.querySelectorAll('.cover-evidence .odds-tests tbody tr'));
-  var tableMatches = oddsRows.length === models.length && models.every((term, i) => {
-    var cells = oddsRows[i].cells;
-    return ['brier', 'auc', 'fold_brier', 'fold_auc'].every((key, j) => cells[j + 2].textContent === term[key].toFixed(3));
-  });
+  var tableMatches = (${coverOdds.toString()})(d);
   var boot = ev.odds_bootstrap;
   var signs = Array.from(document.querySelectorAll('.signs dd'));
   var signsMatch = !boot ? signs.length === 0 : boot.refits === 100 && signs.length === ev.odds_model.beta.length &&
@@ -146,6 +162,7 @@ export const farmAssert = `(() => {
     String(d.view_verdicts.FARM), d.counts.watchlist_on_board + '/' + d.watchlist.length];
   const pills = [...document.querySelectorAll('table.board .verdict .pill')];
   return cards.length === expected.length && cards.every((v, i) => v === expected[i]) &&
+    (${coverOdds.toString()})(d) &&
     pills.length === d.view_verdicts.FARM && pills.every(p => p.textContent === 'FARM') &&
     document.querySelector('[data-verdict="FARM"]').getAttribute('aria-pressed') === 'true';
 })()`;
