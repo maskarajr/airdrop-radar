@@ -85,6 +85,15 @@ test('integrity labels follow the counts', () => {
   assert.equal(recomputedLabel(7, 11), '7/11 recomputed');
 });
 
+test('Indexes use basket issuance and redemption; Dexs use pool liquidity', () => {
+  const index = protocol('Indexes', 'Test Index');
+  const steps = buildFarmSteps(index, 400, 1_000);
+  assert.equal(farmPlan(index, 400).playbook, 'yield');
+  assert.match(steps.find(s => s.role === 'open')!.act, /Issue up to \$1,000 in units/);
+  assert.match(steps.find(s => s.role === 'close')!.act, /component assets/);
+  assert.equal(farmPlan(protocol('Dexs', 'Test Exchange'), 400).playbook, 'dex');
+});
+
 test('improves accepts Brier ties but rejects an increase on either split', () => {
   const previous = { brier: 0.20, fold_brier: 0.22 };
   assert.ok(RadarModel.improves(previous, previous));

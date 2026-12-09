@@ -572,7 +572,7 @@ export function playbookOf(category: string | null): Playbook {
   if (c.includes('insurance')) return 'insurance';
   if (c.includes('basis')) return 'basis';
   if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'lending';
-  if (c.includes('dex') || c.includes('liquidity manager')) return 'dex';
+  if (/\bdex(?:s|es)?\b/.test(c) || c.includes('liquidity manager')) return 'dex';
   if (c.includes('derivative') || c.includes('option') || c.includes('synthetic') || c.includes('perpetual')) return 'perps';
   if (c.includes('rwa')) return 'rwa';
   if (c.includes('stak') || c.includes('restak')) return 'staking';
@@ -683,6 +683,10 @@ function operations(p: SnapshotProtocol, chain: string, play: Playbook): Operati
         close(`Redeem both legs of the ${p.name} basis position together on ${chain}.`),
       ];
     case 'yield':
+      if (p.category?.toLowerCase().includes('index')) return [
+        open(size => `Check issue and redemption quotes for the index at ${at}. Issue up to ${dollars(size)} in units only if you already hold the required basket.`),
+        close(`Redeem the ${p.name} index units on ${chain} for their component assets. Compare each amount received with the redemption quote.`),
+      ];
       return [
         open(size => `Deposit ${dollars(size)} into a ${p.category ?? 'yield'} vault managed by ${at}. Record the shares issued per unit of the underlying.`),
         close(`Redeem the ${p.name} vault shares on ${chain}. Compare underlying received per share to the opening quote.`),
