@@ -84,24 +84,8 @@
       var p = fit.rates[y + '|' + category] ?? fit.rates[y] ?? fit.base;
       return Math.round(p * 1e6) / 1e6;
     }
-    var missing = change === null || change === undefined || !isFinite(change);
-    var days = age === null || age === undefined ? m.median_age_days : Math.min(age, m.age_cap_days);
-    var growth = missing ? 0 : Math.max(m.growth_floor, Math.min(m.growth_cap, change));
-    // Ranked rows record no token: leaving this row out removes one peer and zero tokens.
-    var cell = m.category_counts[category];
-    var prior = DATA.odds.strength;
-    var x = {
-      ln_tvl: Math.log(tvl),
-      age_years: days / rules.days_per_year,
-      age_unknown: age === null || age === undefined ? 1 : 0,
-      change_7d: growth / m.growth_unit,
-      change_missing: missing ? 1 : 0,
-      peer_rate: (cell.k + prior * m.base_rate) / (cell.n - 1 + prior),
-    };
-    var s = m.beta[0];
-    for (var i = 0; i < m.features.length; i += 1) s += m.beta[i + 1] * ((x[m.features[i]] - m.mean[i]) / m.scale[i]);
-    var p2 = 1 / (1 + Math.exp(-s));
-    return Math.round(p2 * 1e6) / 1e6;
+    var p = RadarModel.oddsProbability(m, { category, age, change, tvl, y: 0 }, true);
+    return Math.round(p * 1e6) / 1e6;
   }
 
   function valueAnchor(row, tvl) {

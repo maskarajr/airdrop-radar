@@ -6,6 +6,10 @@
 
 import type { SnapshotProtocol } from './types.ts';
 import { mulberry32 } from './random.ts';
+import RadarModel from '../dashboard/0-model.js';
+
+const { solveLinear, fitOdds, oddsBase, categoryCounts, oddsProbability, logisticPredictor, settings } = RadarModel;
+export const DAYS_PER_YEAR = RadarModel.daysPerYear;
 
 export interface FitDeps {
   playbookOf: (category: string | null) => string;
@@ -101,6 +105,7 @@ export interface OddsModel {
   growth_cap: number;
   age_cap_days: number;
   growth_unit: number;
+  category_prior: number;
   folds: number;
   /** The same years > category estimator that was scored on the held-out rows. */
   hierarchy?: ReturnType<typeof fitHierarchy>;
@@ -212,38 +217,6 @@ function growthX(change: number | null): number {
 function ageX(days: number | null): number {
   const d = days === null ? 365 : Math.max(0, days);
   return Math.log(1 + d);
-}
-
-/** Solve A x = b. Null when the matrix is singular. */
-function solveLinear(matrix: number[][], vector: number[]): number[] | null {
-  const n = vector.length;
-  const a = matrix.map((row, i) => row.concat([vector[i]!]));
-  for (let col = 0; col < n; col += 1) {
-    let pivot = col;
-    let best = Math.abs(a[col]![col]!);
-    for (let r = col + 1; r < n; r += 1) {
-      const v = Math.abs(a[r]![col]!);
-      if (v > best) {
-        best = v;
-        pivot = r;
-      }
-    }
-    if (best < 1e-10) return null;
-    if (pivot !== col) {
-      const tmp = a[col]!;
-      a[col] = a[pivot]!;
-      a[pivot] = tmp;
-    }
-    const div = a[col]![col]!;
-    for (let c = col; c <= n; c += 1) a[col]![c] = a[col]![c]! / div;
-    for (let r = 0; r < n; r += 1) {
-      if (r === col) continue;
-      const f = a[r]![col]!;
-      if (f === 0) continue;
-      for (let c = col; c <= n; c += 1) a[r]![c] = a[r]![c]! - f * a[col]![c]!;
-    }
-  }
-  return a.map((row) => row[n]!);
 }
 
 function normalEq(rows: number[][], y: number[]): { xtx: number[][]; xty: number[] } {
@@ -622,127 +595,9 @@ interface OddsMask {
   category: boolean;
 }
 
-interface OddsFit {
-  base: number;
-  medianAge: number;
-  categories: Map<string, Counts>;
-  mask: OddsMask;
-  mean: number[];
-  scale: number[];
-  beta: number[];
-  features: string[];
-}
-
-function oddsBase(rows: readonly OddsRow[]): number {
-  return rows.length === 0 ? 0.5 : rows.reduce((s, r) => s + r.y, 0) / rows.length;
-}
-
-function categoryCells(rows: readonly OddsRow[]): Map<string, Counts> {
-  const cells = new Map<string, Counts>();
-  for (const r of rows) bump(cells, r.category, r.y);
-  return cells;
-}
-
-function medianAge(rows: readonly OddsRow[]): number {
-  const known = rows.map((r) => r.age).filter((a): a is number => a !== null).sort((a, b) => a - b);
-  if (known.length === 0) return 730;
-  const mid = Math.floor((known.length - 1) / 2);
-  return Math.min(AGE_CAP_DAYS, known[mid]!);
-}
-
-const ODDS_RIDGE = 1;
-const ODDS_STEPS = 30;
-const ODDS_CATEGORY_PRIOR = 5;
-const ODDS_FOLDS = 5;
-export const DAYS_PER_YEAR = 365;
-const AGE_CAP_DAYS = 10 * DAYS_PER_YEAR;
-const ODDS_GROWTH_UNIT = 30;
-
-function featureNames(mask: OddsMask): string[] {
-  const names: string[] = [];
-  if (mask.tvl) names.push('ln_tvl');
-  if (mask.age) names.push('age_years', 'age_unknown');
-  if (mask.growth) names.push('change_7d', 'change_missing');
-  if (mask.category) names.push('peer_rate');
-  return names;
-}
-
-function oddsFeatures(row: OddsRow, fit: OddsFit, leaveOut: boolean): number[] {
-  const names = fit.features;
-  const out: number[] = [];
-  const cell = fit.categories.get(row.category);
-  const k = (cell?.k ?? 0) - (leaveOut ? row.y : 0);
-  const n = (cell?.n ?? 0) - (leaveOut ? 1 : 0);
-  const peer = (k + ODDS_CATEGORY_PRIOR * fit.base) / (n + ODDS_CATEGORY_PRIOR);
-  const age = row.age === null ? fit.medianAge : Math.min(row.age, AGE_CAP_DAYS);
-  const change = row.change === null || !Number.isFinite(row.change) ? 0 : Math.max(-30, Math.min(60, row.change));
-  for (const name of names) {
-    if (name === 'ln_tvl') out.push(Math.log(row.tvl));
-    else if (name === 'age_years') out.push(age / DAYS_PER_YEAR);
-    else if (name === 'age_unknown') out.push(row.age === null ? 1 : 0);
-    else if (name === 'change_7d') out.push(change / ODDS_GROWTH_UNIT);
-    else if (name === 'change_missing') out.push(row.change === null || !Number.isFinite(row.change) ? 1 : 0);
-    else out.push(peer);
-  }
-  return out;
-}
-
-function fitOdds(rows: readonly OddsRow[], mask: OddsMask): OddsFit {
-  const base = oddsBase(rows);
-  const fit: OddsFit = {
-    base,
-    medianAge: medianAge(rows),
-    categories: categoryCells(rows),
-    mask,
-    mean: [],
-    scale: [],
-    beta: [],
-    features: featureNames(mask),
-  };
-  const x = rows.map((r) => oddsFeatures(r, fit, true));
-  const dim = x[0]?.length ?? 0;
-  for (let j = 0; j < dim; j += 1) {
-    const mu = x.reduce((s, row) => s + row[j]!, 0) / x.length;
-    const variance = x.reduce((s, row) => s + (row[j]! - mu) ** 2, 0) / x.length;
-    fit.mean.push(mu);
-    fit.scale.push(Math.sqrt(variance) || 1);
-  }
-  const z = (row: number[]): number[] => [1, ...row.map((v, j) => (v - fit.mean[j]!) / fit.scale[j]!)];
-  const zRows = x.map(z);
-  let w = new Array<number>(dim + 1).fill(0);
-  for (let step = 0; step < ODDS_STEPS; step += 1) {
-    const p = zRows.map((row) => 1 / (1 + Math.exp(-row.reduce((s, v, j) => s + v * w[j]!, 0))));
-    const hessian: number[][] = Array.from({ length: dim + 1 }, () => new Array<number>(dim + 1).fill(0));
-    const gradient = new Array<number>(dim + 1).fill(0);
-    zRows.forEach((row, i) => {
-      const s = p[i]! * (1 - p[i]!);
-      for (let a = 0; a <= dim; a += 1) {
-        gradient[a] = gradient[a]! + (p[i]! - rows[i]!.y) * row[a]!;
-        for (let b = 0; b <= dim; b += 1) hessian[a]![b] = hessian[a]![b]! + s * row[a]! * row[b]!;
-      }
-    });
-    for (let a = 1; a <= dim; a += 1) {
-      hessian[a]![a] = hessian[a]![a]! + ODDS_RIDGE;
-      gradient[a] = gradient[a]! + w[a]!;
-    }
-    const move = solveLinear(hessian, gradient);
-    if (move === null) break;
-    w = w.map((v, j) => v - move[j]!);
-  }
-  fit.beta = w;
-  return fit;
-}
-
-function oddsProbability(fit: OddsFit, row: OddsRow, leaveOut: boolean): number {
-  const x = oddsFeatures(row, fit, leaveOut);
-  let s = fit.beta[0]!;
-  for (let j = 0; j < x.length; j += 1) s += fit.beta[j + 1]! * ((x[j]! - fit.mean[j]!) / fit.scale[j]!);
-  return 1 / (1 + Math.exp(-s));
-}
-
 /** Resample eligible protocols with replacement; keep the shipped mask and ridge fixed.
  * fitOdds rebuilds category rates, imputation, standardisation and coefficients on each sample. */
-function signStability(rows: readonly OddsRow[], shipped: OddsFit): Evidence['odds_bootstrap'] {
+function signStability(rows: readonly OddsRow[], shipped: ReturnType<typeof fitOdds>): Evidence['odds_bootstrap'] {
   const refits = 100;
   const seed = 9;
   const next = mulberry32(seed);
@@ -763,11 +618,6 @@ function signStability(rows: readonly OddsRow[], shipped: OddsFit): Evidence['od
     feature, label: labels[feature]!, sign: signs[j]!, share: matches[j]! / refits,
   }));
   return { refits, seed, terms };
-}
-
-function logisticPredictor(train: readonly OddsRow[], test: readonly OddsRow[], mask: OddsMask): number[] {
-  const fit = fitOdds(train, mask);
-  return test.map((r) => oddsProbability(fit, r, false));
 }
 
 // Listing-date diagnostic, separate from the two random splits used for selection.
@@ -817,11 +667,11 @@ function sortedSlug(rows: readonly OddsRow[]): OddsRow[] {
 
 function crossPredict(rows: readonly OddsRow[], predict: (train: OddsRow[], test: OddsRow[]) => number[]): number[] {
   const out = new Array<number>(rows.length).fill(0.5);
-  for (let fold = 0; fold < ODDS_FOLDS; fold += 1) {
+  for (let fold = 0; fold < settings.folds; fold += 1) {
     const train: OddsRow[] = [];
     const testIndex: number[] = [];
     rows.forEach((r, i) => {
-      if (hashSlug(r.slug) % ODDS_FOLDS === fold) testIndex.push(i);
+      if (hashSlug(r.slug) % settings.folds === fold) testIndex.push(i);
       else train.push(r);
     });
     const test = testIndex.map((i) => rows[i]!);
@@ -849,45 +699,14 @@ function scoreOddsLine(rows: readonly OddsRow[], predict: (train: OddsRow[], tes
   };
 }
 
-function improves(better: OddsScoreLine, against: OddsScoreLine): boolean {
-  return better.brier <= against.brier && better.fold_brier <= against.fold_brier;
-}
-
 interface OddsChoice {
   score: OddsScoreLine;
   mask: OddsMask | null;
   terms: OddsTerm[];
 }
 
-function chooseOdds(rows: readonly OddsRow[]): OddsChoice {
-  const basePredict = (train: OddsRow[], test: OddsRow[]): number[] => {
-    const p = oddsBase(train);
-    return test.map(() => p);
-  };
-  const base = scoreOddsLine(rows, basePredict);
-  const hierarchy = scoreOddsLine(rows, hierarchyPredictor);
-  const masks: { term: string; mask: OddsMask }[] = [
-    { term: 'listing age + peer record', mask: { tvl: false, age: true, growth: false, category: true } },
-    { term: '+ ln TVL', mask: { tvl: true, age: true, growth: false, category: true } },
-    { term: '+ 7-day growth', mask: { tvl: true, age: true, growth: true, category: true } },
-  ];
-  const lines: OddsTerm[] = [
-    { kind: 'base', term: 'base rate', ...base, kept: false },
-    { kind: 'hierarchy', term: 'years > category', ...hierarchy, kept: false },
-  ];
-  let best = hierarchy;
-  let bestMask: OddsMask | null = null;
-  for (const candidate of masks) {
-    const line = scoreOddsLine(rows, (train, test) => logisticPredictor(train, test, candidate.mask));
-    const accepted = improves(line, best);
-    lines.push({ kind: 'logistic', term: candidate.term, ...line, kept: accepted });
-    if (!accepted) break;
-    best = line;
-    bestMask = candidate.mask;
-  }
-  if (bestMask === null) lines[1]!.kept = true;
-  lines.findLast((line) => line.kept)!.shipped = true;
-  return { score: best, mask: bestMask, terms: lines };
+export function chooseOdds(rows: readonly OddsRow[]): OddsChoice {
+  return RadarModel.chooseOdds(rows, scoreOddsLine, hierarchyPredictor);
 }
 
 function emptyOddsModel(): OddsModel {
@@ -901,11 +720,7 @@ function emptyOddsModel(): OddsModel {
     category_counts: {},
     base_rate: 0.5,
     median_age_days: 730,
-    growth_floor: -30,
-    growth_cap: 60,
-    age_cap_days: AGE_CAP_DAYS,
-    growth_unit: ODDS_GROWTH_UNIT,
-    folds: ODDS_FOLDS,
+    ...settings,
   };
 }
 
@@ -940,7 +755,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     const looErrs = applicable ? looErrors(obs, next) : null;
     const walkErrs = applicable ? errorsOn(split.train, split.test, next) : null;
     const loo = looErrs && missOf(looErrs), walk = walkErrs && missOf(walkErrs);
-    const kept = !!(loo && walk && loo.median < finalLoo.median && walk.median < finalWalk.median);
+    const kept = RadarModel.keepsValue(loo?.median, walk?.median, finalLoo.median, finalWalk.median);
     terms.push({
       term, kept, loo_median: loo?.median ?? null, loo_mean: loo?.mean ?? null,
       walk_median: walk?.median ?? null, walk_mean: walk?.mean ?? null,
@@ -1058,8 +873,9 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
   evidence.growth_walk = growthWalk(orderedOdds);
   const fullBase = oddsBase(orderedOdds);
   const rates: Record<string, number> = Object.create(null);
-  for (const [category, cell] of categoryCells(orderedOdds)) {
-    rates[category] = (cell.k + ODDS_CATEGORY_PRIOR * fullBase) / (cell.n + ODDS_CATEGORY_PRIOR);
+  const counts: Record<string, Counts> = categoryCounts(orderedOdds);
+  for (const [category, cell] of Object.entries(counts)) {
+    rates[category] = (cell.k + settings.category_prior * fullBase) / (cell.n + settings.category_prior);
   }
   let oddsFor: (protocol: SnapshotProtocol) => OddsAssignment;
   if (choice.mask !== null) {
@@ -1067,16 +883,9 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     const fit = fitOdds(orderedOdds, mask);
     evidence.odds_bootstrap = signStability(orderedOdds, fit);
     evidence.odds_model = {
-      ...emptyOddsModel(),
+      ...fit,
       kind: 'logistic',
-      beta: fit.beta,
-      mean: fit.mean,
-      scale: fit.scale,
-      features: fit.features,
       category_rate: rates,
-      category_counts: Object.fromEntries(fit.categories),
-      base_rate: fit.base,
-      median_age_days: fit.medianAge,
     };
     const level = `logistic: ${fit.features.join(', ')}`;
     oddsFor = (protocol: SnapshotProtocol): OddsAssignment => {
@@ -1105,7 +914,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     model: evidence.odds_model.kind, ...choice.score,
     base_brier: choice.terms[0]!.brier, base_fold_brier: choice.terms[0]!.fold_brier,
     train: orderedOdds.length - test, test, base_rate: round4(fullBase),
-    strength: choice.mask === null ? STRENGTH : ODDS_CATEGORY_PRIOR,
+    strength: choice.mask === null ? STRENGTH : settings.category_prior,
   };
   return {
     evidence, logMcap, odds: score,

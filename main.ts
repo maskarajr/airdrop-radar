@@ -73,7 +73,7 @@ function copyFiles(from: string, to: string): string[] {
   return copied;
 }
 
-copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
+const dashboard = copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 const jpgs = shots.filter((name) => name.endsWith('.jpg') || name.endsWith('.jpeg'));
 if (jpgs.length < 3) {
@@ -94,5 +94,5 @@ process.stdout.write(
   `token radar: ${accounted}/${snapshot.protocols.length} accounted for; ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early/off-list), ${radar.live_size} traded comps\n` +
     `token radar: default view $${radar.default_deposit_usd} FARM ${radar.view_verdicts.FARM} MARGINAL ${radar.view_verdicts.MARGINAL} SKIP ${radar.view_verdicts.SKIP}\n` +
     `token radar: ${radar.counts.watchlist_in_fit}/${radar.counts.watchlist} watchlist inside the odds fit; ${radar.odds.model}, even/odd Brier ${radar.odds.brier.toFixed(3)} vs ${radar.odds.base_brier.toFixed(3)} base, five-fold ${radar.odds.fold_brier.toFixed(3)}; plans run ${board[0]?.farm_steps.length ?? 0} steps\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${jpgs.length} jpegs) and ${join(out, 'dossier.json')}\n`,
+    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashboard.length} files), ${join(out, 'screenshots')} (${jpgs.length} jpegs) and ${join(out, 'dossier.json')}\n`,
 );
