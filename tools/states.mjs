@@ -1,54 +1,41 @@
 // Shared screenshot and DOM-audit page states. Dev-only. Never imported by main.ts.
 
-export async function applyState(name, evalJs, delay) {
-  if (name === 'detail') {
-    await evalJs(`location.hash = 'metalx-swap'`);
-    await delay(220);
-    return;
-  }
-  if (name === 'comps') {
-    await evalJs(`location.hash = 'comps'`);
-    await delay(160);
-    return;
-  }
-  if (name === 'evidence') {
-    await evalJs(`location.hash = 'evidence'`);
-    await delay(160);
-    return;
-  }
-  await evalJs(`if (location.hash) location.hash = ''`);
-  await delay(120);
-  await evalJs(`var reset = document.getElementById('reset'); if (reset) reset.click();`);
-  await delay(80);
+export async function waitForView(evalJs, hash) {
+  await evalJs(`(async () => {
+    const ready = () => document.getElementById('app')?.dataset.ready === ${JSON.stringify(hash)};
+    if (!ready()) await new Promise((done, reject) => {
+      const observer = new MutationObserver(() => {
+        if (ready()) { observer.disconnect(); clearTimeout(timeout); done(); }
+      });
+      const timeout = setTimeout(() => { observer.disconnect(); reject(Error('View did not render: ' + location.href)); }, 5000);
+      observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-ready'] });
+    });
+    await document.fonts.ready;
+    return true;
+  })()`);
+}
+
+export async function openView(evalJs, hash) {
+  await evalJs(`location.hash = ${JSON.stringify(hash)}`);
+  await waitForView(evalJs, hash);
+}
+
+export async function applyState(name, evalJs) {
+  const route = { detail: 'metalx-swap', comps: 'comps', evidence: 'evidence' }[name] ?? '';
+  await openView(evalJs, route);
+  if (route) return;
+  await evalJs(`document.getElementById('reset').click()`);
   if (name === 'board') return;
-  await evalJs(`
-    var farm = document.querySelector('[data-verdict="FARM"]');
-    if (farm && farm.getAttribute('aria-pressed') !== 'true') farm.click();
-  `);
-  await delay(60);
+  await evalJs(`document.querySelector('[data-verdict="FARM"]').click()`);
   if (name === 'farm') return;
-  await evalJs(`
-    var chain = document.getElementById('chain');
-    var wanted = 'Ethereum';
-    if (chain) {
-      for (var i = 0; i < chain.options.length; i++) if (chain.options[i].value === wanted) chain.selectedIndex = i;
-      chain.dispatchEvent(new Event('change'));
-    }
-  `);
-  await delay(60);
-  await evalJs(`
-    var buttons = document.querySelectorAll('.th-sort');
-    for (var i = 0; i < buttons.length; i++) {
-      if (buttons[i].textContent.indexOf('Net/hour') === 0) { buttons[i].click(); break; }
-    }
-  `);
-  await delay(60);
-  for (let i = 0; i < 3; i++) {
-    await evalJs(`document.querySelectorAll('table.board tbody tr.row td.pick input')[${i}].click()`);
-    await delay(50);
-  }
-  await evalJs(`document.querySelector('table.board tbody tr.row .expand').click()`);
-  await delay(100);
+  await evalJs(`(() => {
+    const chain = document.getElementById('chain');
+    chain.value = 'Ethereum';
+    chain.dispatchEvent(new Event('change'));
+    [...document.querySelectorAll('.th-sort')].find(b => b.textContent.startsWith('Net/hour')).click();
+    for (let i = 0; i < 3; i++) document.querySelectorAll('tr.row td.pick input')[i].click();
+    document.querySelector('tr.row .expand').click();
+  })()`);
 }
 
 function stepCheck(d, text) {

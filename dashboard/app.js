@@ -853,6 +853,7 @@
   }
 
   function render() {
+    delete app.dataset.ready;
     var active = document.activeElement;
     var keepId = active && active.id ? active.id : '';
     var keepPos = (active && typeof active.selectionStart === 'number') ? active.selectionStart : null;
@@ -887,6 +888,7 @@
         if (keepPos !== null && el.setSelectionRange) el.setSelectionRange(keepPos, keepPos);
       }
     }
+    app.dataset.ready = hash;
   }
 
   window.addEventListener('hashchange', render);

@@ -480,6 +480,7 @@ export function growthBand(change: number | null): string {
 }
 
 export function tvlBand(tvl: number): string {
+  if (tvl < 50_000_000) return 'under-50m';
   if (tvl < 100_000_000) return '50-100m';
   if (tvl < 250_000_000) return '100-250m';
   if (tvl < 1_000_000_000) return '250m-1b';

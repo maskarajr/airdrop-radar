@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readFileSync } from 'node:fs';
 import { buildFarmSteps, isOddsEligible, isPreToken } from '../lib/model.ts';
-import { applyState, boardAssert, farmAssert, filterAssert } from './states.mjs';
+import { applyState, boardAssert, farmAssert, filterAssert, openView, waitForView } from './states.mjs';
 
 const snapPath = process.argv[3] || '';
 if (!snapPath) throw new Error('snapshot path required');
@@ -206,12 +206,12 @@ try {
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1440, deviceScaleFactor: 1, mobile: false });
   async function evalJs(expression) {
     const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'page script failed');
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
     return result.result?.value;
   }
   async function open(url) {
     await send('Page.navigate', { url });
-    await delay(400);
+    await waitForView(evalJs, '');
   }
 
   await open(pageUrl);
@@ -220,7 +220,7 @@ try {
 
   const csvLines = readFileSync(resolve(outDir, 'board.csv'), 'utf8').trimEnd().split('\n');
   for (const name of ['board', 'farm', 'detail', 'filtered', 'comps', 'evidence']) {
-    await applyState(name, evalJs, delay);
+    await applyState(name, evalJs);
     const clip = await evalJs(CLIP);
     report('clip-' + name, clip.n === 0, clip.bad.join(' | '));
     const overlap = await evalJs(OVERLAP);
@@ -272,21 +272,16 @@ try {
   {
     const snapshot = JSON.parse(readFileSync(snapPath, 'utf8'));
     const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-    await applyState('board', evalJs, delay);
+    await applyState('board', evalJs);
     const ready = await evalJs(`!!document.getElementById('reset') && !!document.querySelector('[data-verdict=""]')`);
     if (!ready) {
       report('dollars', false, 'no reset');
     } else {
-    await evalJs(`document.getElementById('reset').click()`);
-    await delay(80);
-    await evalJs(`var all = document.querySelector('[data-verdict=""]'); if (all && all.getAttribute('aria-pressed') !== 'true') all.click();`);
-    await delay(80);
     const sample = await evalJs(`window.RADAR.rows.slice(0, 20).map(function (r) { return { slug: r.slug, age: r.age_days, name: r.name }; })`);
     let dollarOk = true;
     let dollarDetail = `${sample.length} rows`;
     for (const capital of [1000, 10000]) {
       await evalJs(`document.querySelector('[data-dep="${capital}"]').click()`);
-      await delay(50);
       for (const row of sample) {
         const protocol = bySlug.get(row.slug);
         if (!protocol) { dollarOk = false; dollarDetail = `missing ${row.slug}`; break; }
@@ -329,8 +324,7 @@ try {
     }
     report('dollars', dollarOk, dollarDetail);
     }
-    await evalJs(`location.hash = 'metalx-swap'`);
-    await delay(200);
+    await openView(evalJs, 'metalx-swap');
     const metal = bySlug.get('metalx-swap');
     const peers = snapshot.protocols.filter(p => p.slug !== metal.slug && p.category === metal.category && isOddsEligible(p));
     const recorded = await evalJs(`(() => {
@@ -360,8 +354,7 @@ try {
     const outside = await evalJs(`window.RADAR.rows.filter(r => !r.odds_in_fit).map(r => r.slug)`);
     let fallbackOk = true;
     for (const slug of outside) {
-      await evalJs(`location.hash = ${JSON.stringify(slug)}`);
-      await delay(100);
+      await openView(evalJs, slug);
       const ok = await evalJs(`(() => {
         const r = window.RADAR.rows.find(r => r.slug === location.hash.slice(1));
         const m = window.RADAR.evidence.odds_model;

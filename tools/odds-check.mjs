@@ -6,6 +6,7 @@
 // Never imported by main.ts.
 
 import { readFileSync } from 'node:fs';
+import { tvlBand } from '../lib/heldout.ts';
 
 const path = process.argv[2];
 if (path === undefined) {
@@ -59,21 +60,12 @@ function growthBand(change) {
   return 'up';
 }
 
-function tvlBand(tvl) {
-  if (tvl < 1e8) return '50-100m';
-  if (tvl < 2.5e8) return '100-250m';
-  if (tvl < 1e9) return '250m-1b';
-  return 'over-1b';
-}
-
 function fineTvl(tvl) {
+  if (tvl < 5e6) return 'under-5m';
   if (tvl < 1e7) return '5-10m';
   if (tvl < 2.5e7) return '10-25m';
   if (tvl < 5e7) return '25-50m';
-  if (tvl < 1e8) return '50-100m';
-  if (tvl < 2.5e8) return '100-250m';
-  if (tvl < 1e9) return '250m-1b';
-  return 'over-1b';
+  return tvlBand(tvl);
 }
 
 const rows = snapshot.protocols
@@ -157,7 +149,8 @@ function hierarchy(train, test, features) {
 
 const fy = (r) => yearBand(r.age);
 const fg = (r) => growthBand(r.change);
-const ft = (r) => tvlBand(r.tvl);
+// The historical r6 comparison combined all rows below $100M into one group.
+const ft = (r) => r.tvl < 1e8 ? 'under-100m' : tvlBand(r.tvl);
 const ff = (r) => fineTvl(r.tvl);
 const fc = (r) => r.cat;
 

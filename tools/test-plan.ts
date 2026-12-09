@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import RadarModel from '../dashboard/0-model.js';
+import { chooseOdds, tvlBand, yearBand } from '../lib/heldout.ts';
 import {
   buildFarmSteps,
   farmPlan,
+  isOddsEligible,
+  positionNet,
   recomputedLabel,
   renderFarmStep,
   watchlistLabel,
@@ -79,4 +83,89 @@ test('integrity labels follow the counts', () => {
   assert.equal(watchlistLabel(12, 40), 'Watchlist 12/40');
   assert.equal(recomputedLabel(203, 203), '203/203 recomputed');
   assert.equal(recomputedLabel(7, 11), '7/11 recomputed');
+});
+
+test('improves accepts Brier ties but rejects an increase on either split', () => {
+  const previous = { brier: 0.20, fold_brier: 0.22 };
+  assert.ok(RadarModel.improves(previous, previous));
+  assert.ok(RadarModel.improves({ brier: 0.19, fold_brier: 0.22 }, previous));
+  assert.ok(RadarModel.improves({ brier: 0.20, fold_brier: 0.21 }, previous));
+  assert.equal(RadarModel.improves({ brier: 0.19, fold_brier: 0.23 }, previous), false);
+  assert.equal(RadarModel.improves({ brier: 0.21, fold_brier: 0.20 }, previous), false);
+});
+
+function ageCohorts(groups: readonly [number, number][]) {
+  // Each pair puts the same observation on both sides of the even/odd split.
+  return Array.from({ length: 80 }, (_, i) => {
+    const [age, y] = groups[Math.floor(i / 2) % groups.length]!;
+    return { slug: 'test-' + String(i).padStart(2, '0'), year: yearBand(age), age, y,
+      category: 'Lending', change: 0, tvl: 1_000_000, listed: null };
+  });
+}
+
+test('chooseOdds ships logistic age when age separates records within a single year band', () => {
+  const choice = chooseOdds(ageCohorts([[30, 0], [310, 1]]));
+  assert.deepEqual(choice.mask, { age: true, category: true, tvl: true, growth: true });
+  const [, hierarchy, age, , growth] = choice.terms;
+  assert.ok(age && hierarchy && growth);
+  assert.ok(age.brier < hierarchy.brier && age.fold_brier < hierarchy.fold_brier);
+  assert.deepEqual(choice.terms.map(term => term.kept), [false, false, true, true, true]);
+  assert.deepEqual(choice.terms.filter(term => term.shipped), [growth]);
+  assert.equal(choice.score.brier, growth.brier);
+});
+
+test('chooseOdds stops at the first rejection and serves the age-band hierarchy', () => {
+  const choice = chooseOdds(ageCohorts([[150, 0], [380, 1], [760, 1], [1200, 0]]));
+  assert.equal(choice.mask, null);
+  assert.equal(choice.terms.length, 3);
+  const [, hierarchy, rejected] = choice.terms;
+  assert.ok(hierarchy?.kept && hierarchy.shipped && rejected);
+  assert.equal(rejected.kept, false);
+  assert.ok(rejected.brier > hierarchy.brier && rejected.fold_brier > hierarchy.fold_brier);
+  assert.equal(choice.score.fold_brier, hierarchy.fold_brier);
+});
+
+test('isOddsEligible admits positive-TVL peers of either label and applies the name and category exclusions', () => {
+  const row = protocol('Lending', 'Test Lend');
+  assert.ok(isOddsEligible(row));
+  assert.ok(isOddsEligible({ ...row, category: null, symbol: 'LEND' }));
+  for (const tvl_usd of [0, -1]) assert.equal(isOddsEligible({ ...row, tvl_usd }), false);
+  for (const category of ['CEX', 'Bridge', 'Canonical Bridge', 'Cross Chain Bridge', 'Liquid Staking', 'Liquid Restaking', 'Stablecoin Wrapper']) {
+    assert.equal(isOddsEligible({ ...row, category }), false, category);
+  }
+  for (const name of ['Wrapped ETH', 'Staked ETH', 'Bridged BTC', 'Test Lend v2', 'Test Lend 1.0']) {
+    assert.equal(isOddsEligible({ ...row, name }), false, name);
+  }
+});
+
+test('the hold budget charges fees once and a 4% annual T-bill for the selected days and deposit', () => {
+  const row = protocol('Lending', 'Test Lend');
+  const plan = farmPlan(row, 400);
+  assert.equal(plan.hold_days, 30);
+  assert.equal(plan.fee_usd, 0.13); // $250 model deposit, 5 basis points
+  assert.equal(plan.capital_charge_usd, 0.82);
+  assert.equal(plan.gas_total_usd, 0.08); // supply, borrow, repay, withdraw
+  for (const [deposit, held, fee, charge] of [
+    [1_000, '$1,000 held; $0.50 fees + $3.29 T-bill', 0.50, 3.29],
+    [10_000, '$10,000 held; $5.00 fees + $32.88 T-bill', 5, 32.88],
+  ] as const) {
+    const steps = buildFarmSteps(row, 400, deposit);
+    assert.deepEqual(steps.filter(s => s.role === 'hold').map(s => [s.cost, s.time]), [[held, '30 days']]);
+    const budget = positionNet(0, row.tvl_usd, deposit, 0.07, plan.gas_total_usd, plan.fee_rate, plan.hold_days, plan.work_minutes);
+    assert.equal(budget.fee_usd, fee);
+    assert.equal(budget.capital_charge_usd, charge);
+    assert.equal(budget.net_usd, -Number((fee + charge + 0.08).toFixed(2)));
+  }
+  const undated = buildFarmSteps(row, null, 1_000).find(s => s.role === 'hold');
+  assert.ok(undated);
+  assert.equal(undated.time, '21 days');
+  assert.equal(undated.cost, '$1,000 held; $0.50 fees + $2.30 T-bill');
+});
+
+test('TVL bands distinguish sub-$50M protocols and change at the stated boundaries', () => {
+  assert.equal(tvlBand(5_000_000), 'under-50m');
+  assert.equal(tvlBand(49_999_999), 'under-50m');
+  assert.equal(tvlBand(50_000_000), '50-100m');
+  assert.equal(tvlBand(99_999_999), '50-100m');
+  assert.equal(tvlBand(100_000_000), '100-250m');
 });

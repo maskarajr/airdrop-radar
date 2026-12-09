@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyState, farmAssert, filterAssert } from './states.mjs';
+import { applyState, farmAssert, filterAssert, waitForView } from './states.mjs';
 
 const outDir = resolve(process.argv[2] || 'out');
 const pageUrl = pathToFileURL(resolve(outDir, 'dashboard/index.html')).href;
@@ -77,11 +77,11 @@ try {
 
   async function open(url) {
     await send('Page.navigate', { url });
-    await delay(400);
+    await waitForView(evalJs, '');
   }
   async function evalJs(expression) {
-    const result = await send('Runtime.evaluate', { expression, returnByValue: true });
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'page script failed');
+    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
     return result.result?.value;
   }
   const shots = [];
@@ -105,11 +105,11 @@ try {
   const boot = await evalJs('({rows: !!(window.RADAR && window.RADAR.rows), text: document.body.innerText.slice(0, 80)})');
   if (!boot || !boot.rows) throw new Error(`page has no radar data: ${JSON.stringify(boot)}`);
 
-  await applyState('farm', evalJs, delay);
+  await applyState('farm', evalJs);
   if (!await evalJs(farmAssert)) throw new Error('FARM cover or stat strip disagrees with the data');
   await shot('1-board.jpg');
 
-  await applyState('detail', evalJs, delay);
+  await applyState('detail', evalJs);
   const detail = await evalJs(`({
     name: document.body.innerText.includes("MetalX"),
     farm: document.body.innerText.includes("FARM"),
@@ -122,7 +122,7 @@ try {
   }
   await shot('2-detail.jpg');
 
-  await applyState('filtered', evalJs, delay);
+  await applyState('filtered', evalJs);
   const filtered = await evalJs(filterAssert);
   const filterPass = filtered && filtered.farm && filtered.chain && filtered.arrow && filtered.rows >= 6 && filtered.expanded === 1 && filtered.cmpW > 0 && filtered.cmpW <= 760 && filtered.slack <= 40 && filtered.heldout && filtered.brier && filtered.ranks && filtered.order && filtered.watch && filtered.steps && filtered.ledger && filtered.recomputed && filtered.tight;
   if (!filterPass) throw new Error('filtered view failed: ' + JSON.stringify(filtered));
