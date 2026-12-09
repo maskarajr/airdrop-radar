@@ -36,7 +36,7 @@
     return p.toFixed(1) + '%';
   }
 
-  function times(n) { return n.toFixed(2) + '×'; }
+  function times(n) { return n == null ? '—' : n.toFixed(2) + '×'; }
 
   function h(tag, attrs, kids) {
     var node = document.createElement(tag);
@@ -104,10 +104,21 @@
     return Math.round(p2 * 1e6) / 1e6;
   }
 
-  function impliedValue(row, tvl = row.tvl_usd, change7d = row.change_7d, ageDays = row.age_days) {
+  function valueAnchor(row, tvl) {
     var e = DATA.evidence;
-    var log = e.beta[0] + e.beta[1] * (Math.log(tvl) - e.center_log_tvl);
-    var n = Math.round(Math.exp(log) * carryOf(change7d, DATA.median_change_7d) * oddsOf(row, ageDays, change7d, tvl));
+    if (e.kind === 'category-median') return Math.exp(Math.log(tvl * e.baseline_multiples[row.category]));
+    var log = e.beta[0], i = 1;
+    if (e.spec.logTvl) log += e.beta[i++] * (Math.log(tvl) - e.center_log_tvl);
+    if (e.spec.family) for (var family of e.families) {
+      if (family === e.reference_family) continue;
+      if (row.playbook === family) log += e.beta[i];
+      i++;
+    }
+    return Math.exp(log);
+  }
+
+  function impliedValue(row, tvl = row.tvl_usd, change7d = row.change_7d, ageDays = row.age_days) {
+    var n = Math.round(valueAnchor(row, tvl) * carryOf(change7d, DATA.median_change_7d) * oddsOf(row, ageDays, change7d, tvl));
     if (!isFinite(n) || n < 1) return 1;
     if (n > rules.max_value_usd) return rules.max_value_usd;
     return n;
@@ -216,11 +227,10 @@
 
   function formulaLine() {
     var e = DATA.evidence;
-    var a = e.beta[0].toFixed(3);
-    var b = e.beta[1].toFixed(3);
-    var c = e.center_log_tvl.toFixed(3);
+    var anchor = e.kind === 'category-median' ? 'TVL × the category, family or global median ratio' :
+      'exp(' + e.beta[0].toFixed(3) + (e.spec.logTvl ? ' + ' + e.beta[1].toFixed(3) + ' × (ln TVL − ' + e.center_log_tvl.toFixed(3) + ')' : '') + (e.spec.family ? ' + family effect' : '') + ')';
     var m = DATA.median_change_7d.toFixed(2);
-    return h('p', { class: 'formula', text: 'If it launches = exp(' + a + ' + ' + b + ' × (ln TVL − ' + c + ')) × weekly carry. Carry adds the change above ' + m + '%, capped at ±' + shareLabel(rules.carry_cap) + '. Implied = round(launch × P).' });
+    return h('p', { class: 'formula', text: 'If it launches = ' + anchor + ' × weekly carry. Carry adds the change above ' + m + '%, capped at ±' + shareLabel(rules.carry_cap) + '. Implied = round(launch × P).' });
   }
 
   function ledger(compact) {
@@ -257,7 +267,7 @@
     var fold = ev.odds_model.folds + '-fold';
     var oddsRows = ev.odds_terms.filter(term => !compact || term.kind !== 'logistic' || term.shipped);
     var fit = h('table', null, [
-      h('caption', { text: 'Value miss · ' + times(ev.flat.median) + ' flat · ' + Math.round(ev.band_coverage * 100) + '% of left-out caps inside band' }),
+      h('caption', { text: 'Value miss · ' + times(ev.flat.median) + ' flat · ' + Math.round(ev.band_coverage * 100) + '% inside band. Keep only if both median misses fall vs the last kept model (start: category median ' + times(ev.baseline.median) + ' / ' + times(ev.baseline.walk_median) + ').' }),
       h('thead', null, [h('tr', null, [h('th', { text: 'Value term' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'LOO' }), h('th', { class: 'num', text: 'Walk' })])]),
       h('tbody', null, ev.terms.map(function (term) {
         return h('tr', null, [
@@ -302,6 +312,7 @@
   }
 
   function termStatus(term) {
+    if (term.loo_median === null || term.walk_median === null) return 'unscored';
     if (term.kind === 'base') return 'baseline';
     if (term.shipped) return 'shipped';
     return term.kept ? 'kept' : 'tested, not kept';
@@ -643,7 +654,7 @@
     var econ = economics(row, dep);
     var verdict = verdictOf(econ.net, econ.perHour);
     var e = DATA.evidence;
-    var anchor = Math.exp(e.beta[0] + e.beta[1] * (Math.log(row.tvl_usd) - e.center_log_tvl));
+    var anchor = valueAnchor(row, row.tvl_usd);
     var gridRows = DATA.drop_shares.map(function (share) {
       var cells = rules.deposits_usd.map(function (size) {
         var cell = economicsAt(row, size, share);
@@ -686,7 +697,7 @@
           h('h3', null, [fn('impliedValue()'), ' / ', fn('oddsOf()')]),
            h('p', { class: 'muted', text: 'P = ' + pct(row.p_token) + ', the estimated share of similar protocols that already record a token. ' + (row.odds_in_fit ? DATA.odds.model + ' fit.' : row.odds_level + (Object.hasOwn(e.odds_model.category_rate, row.category) ? '.' : ' (eligible base rate; no category peers in the fit).')) }),
           h('dl', null, [
-            h('dt', { text: 'Log-TVL anchor' }), h('dd', { text: money(anchor) + ' · β ' + e.beta[0].toFixed(3) + '+' + e.beta[1].toFixed(3) + ' · loo ' + times(e.heldout.loo_median) }),
+            h('dt', { text: 'Value anchor' }), h('dd', { text: money(anchor) + ' · ' + (e.kept.join(' + ') || 'category median') + ' · LOO ' + times(e.heldout.loo_median) }),
              h('dt', { text: 'Weekly carry, clamp ±' + shareLabel(rules.carry_cap) }), h('dd', { text: '× ' + row.carry.toFixed(3) }),
             h('dt', { text: 'If it launches' }), h('dd', { text: money(row.launch_value_usd) }),
             h('dt', { text: 'Implied' }), h('dd', { text: money(row.implied_value_usd) }),

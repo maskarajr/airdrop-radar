@@ -32,6 +32,7 @@ interface Obs {
 export interface Spec {
   logTvl: boolean;
   family: boolean;
+  huber: boolean;
   growth: boolean;
   age: boolean;
 }
@@ -135,7 +136,8 @@ export interface Evidence {
   residual_p75: number;
   residuals: number[];
   scatter: ScatterPoint[];
-  kind: 'ols' | 'category-median';
+  kind: 'ols' | 'huber' | 'category-median';
+  baseline_multiples: Record<string, number>;
   odds_terms: OddsTerm[];
   growth_walk: { cutoff: string; train: number; test: number; without: number; with: number } | null;
   odds_bootstrap: {
@@ -385,39 +387,37 @@ function ratioIndex(train: Obs[]): RatioIndex {
   return { byCat, byFam, global: summarizeRatios(sorted).multiple };
 }
 
-function baselinePred(index: RatioIndex, o: Obs): number {
-  const cat = (index.byCat.get(o.protocol.category ?? 'Uncategorized') ?? []).slice().sort((a, b) => a - b);
-  const fam = (index.byFam.get(o.family) ?? []).slice().sort((a, b) => a - b);
+function baselineMultiple(index: RatioIndex, category: string, family: string): number {
+  const cat = (index.byCat.get(category) ?? []).slice().sort((a, b) => a - b);
+  const fam = (index.byFam.get(family) ?? []).slice().sort((a, b) => a - b);
   let multiple = index.global;
   if (cat.length >= 5) multiple = summarizeRatios(cat).multiple;
   else if (fam.length >= 5) multiple = summarizeRatios(fam).multiple;
-  return o.tvl * multiple;
+  return multiple;
 }
 
 function emptySpec(): Spec {
-  return { logTvl: false, family: false, growth: false, age: false };
+  return { logTvl: false, family: false, huber: false, growth: false, age: false };
 }
 
 function isBaseline(spec: Spec): boolean {
   return !spec.logTvl && !spec.family && !spec.growth && !spec.age;
 }
 
-function errorsOn(train: Obs[], test: Obs[], spec: Spec): number[] | null {
-  if (test.length === 0) return null;
+function valuePredictor(train: Obs[], spec: Spec) {
   if (isBaseline(spec)) {
     const index = ratioIndex(train);
-    return test.map((o) => factorMiss(baselinePred(index, o), o.mcap));
+    const predict = (o: Obs) => Math.log(o.tvl * baselineMultiple(index, o.protocol.category ?? 'Uncategorized', o.family));
+    return { fit: null, predict };
   }
-  const fit = fitBeta(train, spec);
-  if (fit === null) return null;
-  return test.map((o) => factorMiss(Math.exp(predictLn(o, fit, spec)), o.mcap));
+  const fit = spec.huber ? fitHuber(train, spec) : fitBeta(train, spec);
+  return fit && { fit, predict: (o: Obs) => predictLn(o, fit, spec) };
 }
 
-function errorsHuber(train: Obs[], test: Obs[], spec: Spec): number[] | null {
-  if (test.length === 0) return null;
-  const fit = fitHuber(train, spec);
-  if (fit === null) return null;
-  return test.map((o) => factorMiss(Math.exp(predictLn(o, fit, spec)), o.mcap));
+function errorsOn(train: Obs[], test: Obs[], spec: Spec): number[] | null {
+  if (!test.length) return null;
+  const model = valuePredictor(train, spec);
+  return model && test.map(o => factorMiss(Math.exp(model.predict(o)), o.mcap));
 }
 
 function looErrors(obs: Obs[], spec: Spec): number[] | null {
@@ -425,17 +425,6 @@ function looErrors(obs: Obs[], spec: Spec): number[] | null {
   for (let i = 0; i < obs.length; i += 1) {
     const train = obs.slice(0, i).concat(obs.slice(i + 1));
     const err = errorsOn(train, [obs[i]!], spec);
-    if (err === null) return null;
-    out.push(err[0]!);
-  }
-  return out;
-}
-
-function looHuber(obs: Obs[], spec: Spec): number[] | null {
-  const out: number[] = [];
-  for (let i = 0; i < obs.length; i += 1) {
-    const train = obs.slice(0, i).concat(obs.slice(i + 1));
-    const err = errorsHuber(train, [obs[i]!], spec);
     if (err === null) return null;
     out.push(err[0]!);
   }
@@ -495,7 +484,7 @@ function lineFrom(fit: Fit | null, spec: Spec, globalMultiple: number): { interc
 
 export interface Heldout {
   evidence: Evidence;
-  /** Natural log of fitted mcap, or null when the kept model is the category median. */
+  /** Natural log of the selected cap estimate; requires positive TVL. */
   logMcap: (protocol: SnapshotProtocol) => number | null;
   odds: OddsScore;
   oddsFor: (protocol: SnapshotProtocol) => OddsAssignment;
@@ -543,14 +532,14 @@ function bandCoverage(obs: Obs[], spec: Spec): number {
   let hit = 0;
   for (let i = 0; i < obs.length; i += 1) {
     const train = obs.slice(0, i).concat(obs.slice(i + 1));
-    const fit = fitBeta(train, spec);
-    if (fit === null) continue;
+    const model = valuePredictor(train, spec);
+    if (model === null) continue;
     const resid: number[] = [];
-    for (const o of train) resid.push(o.y - predictLn(o, fit, spec));
+    for (const o of train) resid.push(o.y - model.predict(o));
     resid.sort((a, b) => a - b);
     const lo = percentile(resid, MIDDLE_HALF.low);
     const hi = percentile(resid, MIDDLE_HALF.high);
-    const err = obs[i]!.y - predictLn(obs[i]!, fit, spec);
+    const err = obs[i]!.y - model.predict(obs[i]!);
     if (err >= lo && err <= hi) hit += 1;
   }
   return round4(hit / obs.length);
@@ -943,52 +932,35 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
 
   const split = walkSplit(obs);
   const baseLoo = missOf(looErrors(obs, emptySpec())!);
-  const baseWalkErr = errorsOn(split.train, split.test, emptySpec())!;
-  const baseWalk = missOf(baseWalkErr);
-
-  const spec: Spec = { logTvl: true, family: false, growth: false, age: false };
-  const finalLoo = missOf(looErrors(obs, spec)!);
-  const finalWalk = missOf(errorsOn(split.train, split.test, spec)!);
-  const terms: TermRow[] = [
-    {
-      term: 'log TVL',
-      kept: true,
-      loo_median: finalLoo.median,
-      loo_mean: finalLoo.mean,
-      walk_median: finalWalk.median,
-      walk_mean: finalWalk.mean,
-      against_loo_median: baseLoo.median,
-      against_walk_median: baseWalk.median,
-    },
-  ];
-  const candidate = (term: TermRow['term'], looErrs: number[] | null, walkErrs: number[] | null): void => {
-    if (looErrs === null || walkErrs === null) return;
-    const loo = missOf(looErrs);
-    const walk = missOf(walkErrs);
+  const baseWalk = missOf(errorsOn(split.train, split.test, emptySpec()) ?? []);
+  let spec = emptySpec(), finalLoo = baseLoo, finalWalk = baseWalk;
+  const terms: TermRow[] = [];
+  function candidate(term: TermRow['term'], next: Spec) {
+    const applicable = !next.huber || !isBaseline(next);
+    const looErrs = applicable ? looErrors(obs, next) : null;
+    const walkErrs = applicable ? errorsOn(split.train, split.test, next) : null;
+    const loo = looErrs && missOf(looErrs), walk = walkErrs && missOf(walkErrs);
+    const kept = !!(loo && walk && loo.median < finalLoo.median && walk.median < finalWalk.median);
     terms.push({
-      term,
-      kept: false, // These are diagnostics; fullFit uses the log-TVL spec.
-      loo_median: loo.median,
-      loo_mean: loo.mean,
-      walk_median: walk.median,
-      walk_mean: walk.mean,
+      term, kept, loo_median: loo?.median ?? null, loo_mean: loo?.mean ?? null,
+      walk_median: walk?.median ?? null, walk_mean: walk?.mean ?? null,
       against_loo_median: finalLoo.median,
       against_walk_median: finalWalk.median,
     });
-  };
-  candidate('family effects', looErrors(obs, { ...spec, family: true }), errorsOn(split.train, split.test, { ...spec, family: true }));
-  candidate('Huber loss', looHuber(obs, spec), errorsHuber(split.train, split.test, spec));
-  const fullFit = isBaseline(spec) ? null : fitBeta(obs, spec);
-  const globalMultiple = ratioIndex(obs).global;
-  const line = lineFrom(fullFit, spec, globalMultiple);
-
-  const residuals: number[] = [];
-  if (fullFit !== null) {
-    for (const o of obs) residuals.push(o.y - predictLn(o, fullFit, spec));
-  } else {
-    const index = ratioIndex(obs);
-    for (const o of obs) residuals.push(Math.log(o.mcap) - Math.log(baselinePred(index, o)));
+    if (kept && loo && walk) { spec = next; finalLoo = loo; finalWalk = walk; }
   }
+  candidate('log TVL', { ...spec, logTvl: true });
+  candidate('family effects', { ...spec, family: true });
+  candidate('Huber loss', { ...spec, huber: true });
+  const selected = valuePredictor(obs, spec)!;
+  const fullFit = selected.fit;
+  const index = ratioIndex(obs);
+  const line = lineFrom(fullFit, spec, index.global);
+  const baselineMultiples: Record<string, number> = Object.create(null);
+  if (!fullFit) for (const category of new Set(protocols.map(p => p.category))) {
+    baselineMultiples[category ?? 'Uncategorized'] = baselineMultiple(index, category ?? 'Uncategorized', deps.playbookOf(category));
+  }
+  const residuals = obs.map(o => o.y - selected.predict(o));
   residuals.sort((a, b) => a - b);
   const residualP25 = percentile(residuals, MIDDLE_HALF.low);
   const residualP75 = percentile(residuals, MIDDLE_HALF.high);
@@ -1029,7 +1001,8 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     residual_p75: residualP75,
     residuals,
     scatter: obs.map((o) => ({ slug: o.slug, tvl: o.tvl, mcap: o.mcap })),
-    kind: fullFit === null ? 'category-median' : 'ols',
+    kind: fullFit === null ? 'category-median' : spec.huber ? 'huber' : 'ols',
+    baseline_multiples: baselineMultiples,
     flat: { median: flat.median, mean: flat.mean },
     band_coverage: coverage,
     odds_terms: [],
@@ -1040,7 +1013,6 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
   };
 
   const logMcap = (protocol: SnapshotProtocol): number | null => {
-    if (fullFit === null) return null;
     const tvl = protocol.tvl_usd ?? 0;
     if (!(tvl > 0)) return null;
     const o: Obs = {
@@ -1055,7 +1027,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
       listed: protocol.listed_at,
       slug: protocol.slug,
     };
-    return predictLn(o, fullFit, spec);
+    return selected.predict(o);
   };
 
   const oddsRows: OddsRow[] = [];
