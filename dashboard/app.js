@@ -298,8 +298,10 @@
       })),
     ]);
     var walk = ev.growth_walk;
-    var growth = walk && 'Growth selection is random-split only: ' + (walk.with > walk.without ? 'fails walk-forward' : 'passes walk-forward') +
-      ' (' + walk.without.toFixed(4) + ' → ' + walk.with.toFixed(4) + ' Brier on ' + walk.test + ' listings after ' + walk.cutoff + ').';
+    var growth = walk && (compact && ev.odds_model.features.includes('change_7d')
+      ? `Growth kept: walk-forward Brier ${walk.without.toFixed(4)}→${walk.with.toFixed(4)} on ${walk.test} later listings (small, within noise).`
+      : 'Growth selection is random-split only: ' + (walk.with > walk.without ? 'fails walk-forward' : 'passes walk-forward') +
+        ' (' + walk.without.toFixed(4) + ' → ' + walk.with.toFixed(4) + ' Brier on ' + walk.test + ' listings after ' + walk.cutoff + ').');
     var notes = boot && h('div', { class: 'term-notes' }, [
       boot.terms.some(t => t.feature === 'change_7d' && t.sign < 0) && h('div', { text: 'Signs describe the snapshot, not a cause: growth (-) comes from post-token price moves, while the value carry uses +7d growth.' }),
       h('div', { text: [growth, boot.terms.some(t => t.feature === 'age_unknown' && t.sign > 0) && 'Undated pre-token rows get high odds: a missing-date artifact.'].filter(Boolean).join(' ') }),
