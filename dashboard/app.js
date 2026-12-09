@@ -269,7 +269,7 @@
       })),
     ]);
     var ladder = h('table', { class: 'odds-tests' }, [
-      h('caption', { text: 'Token record · ' + (DATA.odds.train + DATA.odds.test) + ' eligible · ' + fitCoverage() }),
+      h('caption', { text: 'Token record · ' + (DATA.odds.train + DATA.odds.test) + ' eligible · ' + fitCoverage() + '. Keep a term when it does not raise even/odd Brier and does not raise ' + fold + ' Brier.' }),
       h('thead', null, [h('tr', null, [h('th', { text: 'Odds model' }), h('th', { text: 'Status' }), h('th', { class: 'num', text: 'Even/odd Brier' }), h('th', { class: 'num', text: 'AUC' }), h('th', { class: 'num', text: fold + ' Brier' }), h('th', { class: 'num', text: 'AUC' })])]),
       h('tbody', null, oddsRows.map(function (term) {
         return h('tr', null, [
@@ -287,10 +287,18 @@
       h('h3', { text: 'Odds coefficient sign held · ' + boot.refits + ' bootstrap refits' }),
       h('dl', null, boot.terms.map(function (term) {
         var sign = term.sign > 0 ? '+' : term.sign < 0 ? '−' : '0';
-        return h('div', null, [h('dt', { text: term.label + ' (' + sign + ')' }), h('dd', { text: shareLabel(term.share) })]);
+        var label = term.feature === 'age_unknown' ? 'Age missing: artifact' : term.label;
+        return h('div', null, [h('dt', { text: label + ' (' + sign + ')' }), h('dd', { text: shareLabel(term.share) })]);
       })),
     ]);
-    return h('section', { class: 'terms' + (compact ? ' cover-evidence' : '') + (boot ? ' with-signs' : '') }, [fit, ladder, signs]);
+    var walk = ev.growth_walk;
+    var growth = walk && 'Growth selection is random-split only: ' + (walk.with > walk.without ? 'fails walk-forward' : 'passes walk-forward') +
+      ' (' + walk.without.toFixed(4) + ' → ' + walk.with.toFixed(4) + ' Brier on ' + walk.test + ' listings after ' + walk.cutoff + ').';
+    var notes = boot && h('div', { class: 'term-notes' }, [
+      boot.terms.some(t => t.feature === 'change_7d' && t.sign < 0) && h('div', { text: 'Signs describe the snapshot, not a cause: growth (-) comes from post-token price moves, while the value carry uses +7d growth.' }),
+      h('div', { text: [growth, boot.terms.some(t => t.feature === 'age_unknown' && t.sign > 0) && 'Undated pre-token rows get high odds: a missing-date artifact.'].filter(Boolean).join(' ') }),
+    ]);
+    return h('section', { class: 'terms' + (compact ? ' cover-evidence' : '') + (boot ? ' with-signs' : '') }, [fit, ladder, signs, notes]);
   }
 
   function termStatus(term) {

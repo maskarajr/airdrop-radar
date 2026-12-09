@@ -137,6 +137,7 @@ export interface Evidence {
   scatter: ScatterPoint[];
   kind: 'ols' | 'category-median';
   odds_terms: OddsTerm[];
+  growth_walk: { cutoff: string; train: number; test: number; without: number; with: number } | null;
   odds_bootstrap: {
     refits: number;
     seed: number;
@@ -441,11 +442,12 @@ function looHuber(obs: Obs[], spec: Spec): number[] | null {
   return out;
 }
 
-function walkSplit(obs: Obs[]): { train: Obs[]; test: Obs[]; cutoff: string } {
+function walkSplit<T extends { listed: string | null; slug: string }>(obs: T[]): { train: T[]; test: T[]; cutoff: string } {
   const dated = obs
     .filter((o) => o.listed !== null)
     .slice()
     .sort((a, b) => (a.listed! < b.listed! ? -1 : a.listed! > b.listed! ? 1 : a.slug < b.slug ? -1 : 1));
+  if (!dated.length) return { train: obs, test: [], cutoff: '' };
   const fracs = [0.7, 0.6, 0.5];
   for (const frac of fracs) {
     const idx = Math.max(0, Math.floor(dated.length * frac) - 1);
@@ -608,6 +610,7 @@ function auc(pairs: { p: number; y: number }[]): number {
 
 interface OddsRow {
   slug: string;
+  listed: string | null;
   category: string;
   age: number | null;
   change: number | null;
@@ -776,6 +779,15 @@ function signStability(rows: readonly OddsRow[], shipped: OddsFit): Evidence['od
 function logisticPredictor(train: readonly OddsRow[], test: readonly OddsRow[], mask: OddsMask): number[] {
   const fit = fitOdds(train, mask);
   return test.map((r) => oddsProbability(fit, r, false));
+}
+
+// Listing-date diagnostic, separate from the two random splits used for selection.
+function growthWalk(rows: OddsRow[]): Evidence['growth_walk'] {
+  const { train, test, cutoff } = walkSplit(rows);
+  if (!test.length) return null;
+  const ys = test.map(r => r.y);
+  const score = (growth: boolean) => round4(brier(logisticPredictor(train, test, { age: true, tvl: true, category: true, growth }), ys));
+  return { cutoff, train: train.length, test: test.length, without: score(false), with: score(true) };
 }
 
 function fitHierarchy(train: readonly OddsRow[]) {
@@ -1021,6 +1033,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     flat: { median: flat.median, mean: flat.mean },
     band_coverage: coverage,
     odds_terms: [],
+    growth_walk: null,
     odds_bootstrap: null,
     odds_model: emptyOddsModel(),
     odds_base: 0,
@@ -1051,6 +1064,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     const age = deps.ageDays(asOf, protocol.listed_at);
     return {
       slug: protocol.slug,
+      listed: protocol.listed_at,
       category: protocol.category ?? 'Uncategorized',
       age,
       change: protocol.change_7d,
@@ -1069,6 +1083,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
   const trainingSlugs = new Set(orderedOdds.map(row => row.slug));
   const choice = chooseOdds(orderedOdds);
   evidence.odds_terms = choice.terms;
+  evidence.growth_walk = growthWalk(orderedOdds);
   const fullBase = oddsBase(orderedOdds);
   const rates: Record<string, number> = Object.create(null);
   for (const [category, cell] of categoryCells(orderedOdds)) {
