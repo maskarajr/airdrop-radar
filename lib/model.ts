@@ -69,6 +69,7 @@ export const GAS_DEFAULT_CENTS = 80;
 export const CAPITAL_APR = 0.04;
 
 export const CARRY_CAP = 0.25;
+const RANK_DRAWS = 80;
 export const DROP_SHARE = 0.07;
 export const FARM_PER_HOUR = 25;
 /** Board opens on this deposit. Plan size, $1k and $10k stay as controls. */
@@ -269,6 +270,10 @@ export interface RadarData {
   ledger: LedgerSegment[];
   verdicts: { FARM: number; MARGINAL: number; SKIP: number };
   median_change_7d: number;
+  carry_cap: number;
+  capital_apr: number;
+  rank_draws: number;
+  exit_week: { percentile: number; change_7d: number | null };
   default_deposit_usd: number;
   drop_shares: number[];
   view_verdicts: VerdictTally;
@@ -482,11 +487,8 @@ export function exitTriggerTvl(tvl: number): number {
 
 export type FarmRole = 'safety' | 'open' | 'follow' | 'hold' | 'weekly' | 'close' | 'log';
 
-export interface FarmStep {
+export interface FarmStep extends Piece {
   role: FarmRole;
-  act: string;
-  cost: string;
-  time: string;
 }
 
 export function watchlistLabel(have: number, total: number): string {
@@ -615,10 +617,12 @@ interface Piece {
   act: string;
   cost: string;
   time: string;
+  /** Gas for unconditional actions only. Optional rebalances and weekly sends have no committed TX. */
+  committed_gas_usd: number;
 }
 
-function piece(text: string, cost: string, time: string): Piece {
-  return { act: text, cost, time };
+function piece(text: string, cost: string, time: string, committedGas = 0): Piece {
+  return { act: text, cost, time, committed_gas_usd: committedGas };
 }
 
 export function renderFarmStep(step: FarmStep): string {
@@ -766,7 +770,7 @@ function actionVerb(play: Playbook): string {
 }
 
 function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
-  const { name, chain, capital, gasText, setupMin, tvl } = ctx;
+  const { name, chain, capital, gasText, gasUsd, setupMin, tvl } = ctx;
   const note = chainNote(ctx.chains);
   const sized = `TVL on record is ${formatCompact(tvl)}, so this ${ctx.verb} uses ${dollars(capital)} and about ${setupMin} minutes on ${chain}.`;
   const followMin = Math.max(8, Math.round(setupMin * 0.6));
@@ -777,12 +781,12 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Supply ${dollars(capital)} of a liquid stablecoin to ${name} on ${chain}.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Borrow about ${dollars(borrow)} against that ${name} supply on ${chain} and keep the health factor above 2.0. Repay first if it prints under 1.8.`,
           gasText,
-          `${followMin} minutes`,
+          `${followMin} minutes`, gasUsd,
         ),
       ];
     }
@@ -791,7 +795,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `LP ${dollars(capital)} in ${name}'s deepest stablecoin pair on ${chain}. If the pool is concentrated, set the range about 10% either side of the price.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Rebalance that ${name} LP on ${chain} once if the price leaves the range. If it stays inside, leave the position and do not open a second pool.`,
@@ -804,12 +808,12 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Deposit ${dollars(capital)} of stablecoin margin on ${name}, ${chain}, before any trade.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Trade one hedge on ${name} (${chain}) with notional near ${dollars(Math.round(capital / 2))}. Close it if margin health drops under 50%.`,
           gasText,
-          `${followMin} minutes`,
+          `${followMin} minutes`, gasUsd,
         ),
       ];
     case 'basis':
@@ -817,7 +821,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Trade the ${name} basis the app marks delta-neutral, size ${dollars(capital)}, on ${chain}. Do not add a borrow loop.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Read the ${name} funding figure on ${chain} once at the open. If the app does not place the hedge, do not trade one by hand.`,
@@ -830,7 +834,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Deposit ${dollars(capital)} into the main ${name} vault on ${chain} and keep the share token in this wallet.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Leave that ${name} deposit on ${chain} as one vault. Do not deposit the shares into a second protocol during the ${ctx.hold}-day hold.`,
@@ -848,7 +852,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Mint ${dollars(capital)} of the ${name} claim on ${chain} and leave it in this wallet.${note}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes after the check`,
+          `${setupMin} minutes after the check`, gasUsd,
         ),
       ];
     case 'staking':
@@ -856,7 +860,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Stake ${dollars(capital)} through ${name} on ${chain} and keep the receipt in this wallet. Do not lend the receipt out.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Match the ${name} receipt on ${chain} to the stake, minus the gas just paid. If it does not match, unwind.`,
@@ -864,30 +868,32 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
           `${Math.max(5, Math.round(followMin / 2))} minutes`,
         ),
       ];
-    case 'bridge':
+    case 'bridge': {
+      const roundTripGas = gasUsd * 2;
       return [
         piece(
           `Bridge ${dollars(capital)} of stablecoin through ${name} to ${chain}, then bridge the same amount back. Use only the page ${name} publishes. ${sized}`,
-          `${dollars(capital)} of capital and ${gasPhrase(ctx.gasUsd * 2, chain)} for the two bridge transactions`,
-          `${setupMin + 10} minutes`,
+          `${dollars(capital)} of capital and ${gasPhrase(roundTripGas, chain)} for the two bridge transactions`,
+          `${setupMin + 10} minutes`, roundTripGas,
         ),
         piece(
           `On ${chain}, use the bridged ${name} balance in one swap or deposit the app itself offers, then stop.`,
           gasText,
-          `${followMin} minutes`,
+          `${followMin} minutes`, gasUsd,
         ),
       ];
+    }
     case 'prediction':
       return [
         piece(
           `Deposit ${dollars(capital)} on ${name}, ${chain}, before placing a trade.${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Trade one position in the most liquid ${name} market on ${chain}, at most ${dollars(Math.max(10, Math.round(capital * 0.2)))}. Do not open a second market.`,
           gasText,
-          `${followMin} minutes`,
+          `${followMin} minutes`, gasUsd,
         ),
       ];
     case 'launchpad':
@@ -908,7 +914,7 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Buy ${dollars(capital)} of cover from ${name} on ${chain}, only for an asset this wallet already holds.${note} ${sized}`,
           `${dollars(capital)} of premium capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Save the ${name} policy id on ${chain} and confirm the cover lasts at least ${ctx.hold} days.`,
@@ -921,12 +927,12 @@ function actionSteps(play: Playbook, ctx: FarmContext): Piece[] {
         piece(
           `Deposit ${dollars(capital)} into the primary ${name} contract on ${chain} (${ctx.category}).${note} ${sized}`,
           `${dollars(capital)} of capital and ${gasText}`,
-          `${setupMin} minutes`,
+          `${setupMin} minutes`, gasUsd,
         ),
         piece(
           `Take the receipt, a small swap, or a vote on ${name} (${chain}), one action only, then stop.`,
           gasText,
-          `${followMin} minutes`,
+          `${followMin} minutes`, gasUsd,
         ),
       ];
     default:
@@ -1071,7 +1077,7 @@ function planAt(p: SnapshotProtocol, age: number | null, stepCapital: number | n
 }
 
 function roleOf(role: FarmRole, part: Piece): FarmStep {
-  return { role, act: part.act, cost: part.cost, time: part.time };
+  return { role, ...part };
 }
 
 function shapeSteps(play: Playbook, steps: readonly Piece[], ctx: FarmContext): FarmStep[] {
@@ -1082,7 +1088,7 @@ function shapeSteps(play: Playbook, steps: readonly Piece[], ctx: FarmContext): 
   const weekly = roleOf('weekly', steps[4]!);
   const log = roleOf('log', steps[5]!);
   const closeMin = Math.max(8, Math.round(ctx.setupMin * 0.5));
-  const close = (text: string): FarmStep => roleOf('close', piece(text, ctx.gasText, `${closeMin} minutes`));
+  const close = (text: string): FarmStep => roleOf('close', piece(text, ctx.gasText, `${closeMin} minutes`, ctx.gasUsd));
   switch (play) {
     case 'lending':
       return [
@@ -1411,8 +1417,7 @@ function scoreBoard(snapshot: Snapshot, held: ReturnType<typeof buildHeldout>): 
   const residuals = held.evidence.residuals;
   const samples = scored.map(() => [] as number[]);
   if (residuals.length > 0) {
-    const draws = 80;
-    for (let b = 0; b < draws; b += 1) {
+    for (let b = 0; b < RANK_DRAWS; b += 1) {
       const vals = scored.map((s, i) => {
         const draw = residuals[mix32(b * 100003 + i * 97) % residuals.length]!;
         return clampValue(Math.exp(s.log + draw) * s.carry * s.odds.p);
@@ -1540,6 +1545,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     throw new Error(`token radar: ledger sums to ${ledgerSum}, snapshot has ${snapshot.protocols.length}`);
   }
   const median7 = medianChange(snapshot.protocols.map((row) => row.change_7d));
+  const changes = snapshot.protocols.map((p) => p.change_7d).filter((n): n is number => n !== null).sort((a, b) => a - b);
+  const exitPercentile = 5;
+  const exitChange = changes[Math.ceil(changes.length * exitPercentile / 100) - 1] ?? null;
   const verdicts = { FARM: 0, MARGINAL: 0, SKIP: 0 };
   for (const row of board) {
     verdicts[row.verdict] += 1;
@@ -1580,6 +1588,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     ledger,
     verdicts,
     median_change_7d: median7,
+    carry_cap: CARRY_CAP,
+    capital_apr: CAPITAL_APR,
+    rank_draws: RANK_DRAWS,
+    exit_week: { percentile: exitPercentile, change_7d: exitChange },
     default_deposit_usd: DEFAULT_VIEW_DEPOSIT_USD,
     drop_shares: [...DROP_SHARES],
     view_verdicts: tallyVerdicts(board, DEFAULT_VIEW_DEPOSIT_USD, DROP_SHARE),

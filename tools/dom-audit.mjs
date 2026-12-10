@@ -96,6 +96,23 @@ const GAPS = `(() => {
   return bad;
 })()`;
 
+// Runs inside the detail page. Multiply the numbers a reader can copy from the table.
+function reconcilePrintedFigure() {
+  const slug = decodeURIComponent(location.hash.slice(1));
+  const row = window.RADAR.rows.find(r => r.slug === slug);
+  const lines = [...document.querySelectorAll('.build-up tbody tr')];
+  if (!row || lines.length !== 6 || document.querySelector('.detail h2')?.textContent !== row.name) return null;
+  const dollars = line => Number(line.cells[2].textContent.replace(/[$,]/g, ''));
+  let product = dollars(lines[0]);
+  if (product !== row.tvl_usd) return null;
+  for (const line of lines) {
+    const factor = line.cells[1].textContent;
+    if (factor !== '—') product *= Number(factor.replace(/^×/, ''));
+    if (Math.round(product) !== dollars(line)) return null;
+  }
+  return Math.round(product) === row.implied_value_usd ? slug : null;
+}
+
 let ws;
 let failed = 0;
 function report(name, ok, detail) {
@@ -171,6 +188,23 @@ try {
     if (name === 'detail') {
       const gaps = await evalJs(GAPS);
       report('panel-gap', gaps.length === 0, gaps.join(' | '));
+      const bounds = await evalJs(`['.build-up', '.peer-prices', '.farm-plan', '.sensitivity', '.break-evens', '.exit-trigger', 'svg.chart', '.scenarios'].map(sel => {
+        const el = document.querySelector(sel);
+        if (!el) return { sel, visible: false };
+        const rect = (el.matches('table, svg') ? el.closest('.panel') : el).getBoundingClientRect();
+        const bottom = rect.bottom + scrollY;
+        return { sel, bottom, visible: rect.height > 0 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && bottom <= innerHeight };
+      })`);
+      report('shot-2-bounds', bounds.every(b => b.visible), bounds.map(b => `${b.sel} ${b.bottom?.toFixed(1) ?? 'missing'}`).join(' · '));
+      const peers = await evalJs(`(() => {
+        const e = window.RADAR.evidence;
+        const misses = e.scatter.map(p => Math.max(p.heldout_cap_usd / p.mcap, p.mcap / p.heldout_cap_usd)).sort((a, b) => a - b);
+        const mid = (misses.length - 1) / 2;
+        const median = (misses[Math.floor(mid)] + misses[Math.ceil(mid)]) / 2;
+        return { n: misses.length, median, match: misses.length === window.RADAR.comparables.length && misses.every(Number.isFinite) && Number(median.toFixed(4)) === e.heldout.loo_median };
+      })()`);
+      report('peer-loo', peers.match, `${peers.n} priced comps, median ${peers.median.toFixed(4)}×`);
+      if (process.argv.includes('--detail-text')) process.stdout.write((await evalJs(`document.querySelector('.detail-stack').innerText`)) + '\n');
     }
     if (name === 'filtered') {
       const expanded = await evalJs(`document.querySelectorAll('table.board tbody tr.expanded').length`);
@@ -261,6 +295,18 @@ try {
     })()`);
     report('as-recorded', !!(recorded && recorded.match), recorded ? `${recorded.cell} vs ${recorded.shown} vs ${recorded.again}` : 'missing');
   }
+
+  const slugs = await evalJs('window.RADAR.rows.map(r => r.slug)');
+  const mismatches = [];
+  for (const slug of slugs) {
+    await send('Page.navigate', { url: pageUrl + '#' + encodeURIComponent(slug) });
+    const result = await send('Runtime.evaluate', {
+      expression: `new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done((${reconcilePrintedFigure})()))))`,
+      awaitPromise: true, returnByValue: true,
+    });
+    if (result.result?.value !== slug) mismatches.push(slug);
+  }
+  report('printed-products', mismatches.length === 0, `${slugs.length - mismatches.length}/${slugs.length} rows` + (mismatches.length ? ': ' + mismatches.join(', ') : ''));
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();
   chrome.kill('SIGKILL');

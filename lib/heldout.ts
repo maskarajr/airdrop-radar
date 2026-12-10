@@ -63,6 +63,7 @@ export interface ScatterPoint {
   slug: string;
   tvl: number;
   mcap: number;
+  heldout_cap_usd: number | null;
 }
 
 export interface OddsTerm {
@@ -460,21 +461,23 @@ function flatLoo(obs: Obs[]): { median: number; mean: number } {
   return { median: miss.median, mean: miss.mean };
 }
 
-function bandCoverage(obs: Obs[], spec: Spec): number {
+function heldoutBand(obs: Obs[], spec: Spec): { coverage: number; caps: (number | null)[] } {
   let hit = 0;
-  for (let i = 0; i < obs.length; i += 1) {
+  const caps = obs.map((peer, i) => {
     const train = obs.slice(0, i).concat(obs.slice(i + 1));
     const fit = fitBeta(train, spec);
-    if (fit === null) continue;
+    if (fit === null) return null;
     const resid: number[] = [];
     for (const o of train) resid.push(o.y - predictLn(o, fit, spec));
     resid.sort((a, b) => a - b);
     const lo = percentile(resid, 0.25);
     const hi = percentile(resid, 0.75);
-    const err = obs[i]!.y - predictLn(obs[i]!, fit, spec);
+    const logCap = predictLn(peer, fit, spec);
+    const err = peer.y - logCap;
     if (err >= lo && err <= hi) hit += 1;
-  }
-  return round4(hit / obs.length);
+    return Math.exp(logCap);
+  });
+  return { coverage: round4(hit / obs.length), caps };
 }
 
 interface Counts {
@@ -688,7 +691,7 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
   const residualP25 = percentile(residuals, 0.25);
   const residualP75 = percentile(residuals, 0.75);
   const flat = flatLoo(obs);
-  const coverage = bandCoverage(obs, spec);
+  const heldout = heldoutBand(obs, spec);
 
   const evidence: Evidence = {
     comparable_count: obs.length,
@@ -723,10 +726,10 @@ export function buildHeldout(protocols: SnapshotProtocol[], asOf: string, deps: 
     residual_p25: residualP25,
     residual_p75: residualP75,
     residuals,
-    scatter: obs.map((o) => ({ slug: o.slug, tvl: o.tvl, mcap: o.mcap })),
+    scatter: obs.map((o, i) => ({ slug: o.slug, tvl: o.tvl, mcap: o.mcap, heldout_cap_usd: heldout.caps[i] ?? null })),
     kind: fullFit === null ? 'category-median' : 'ols',
     flat: { median: flat.median, mean: flat.mean },
-    band_coverage: coverage,
+    band_coverage: heldout.coverage,
     odds_terms: [],
     odds_cells: [],
     odds_base: 0,

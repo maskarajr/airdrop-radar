@@ -148,6 +148,7 @@
     var perHour = row.work_minutes > 0 ? net / (row.work_minutes / 60) : 0;
     return {
       drop: Math.round(drop * 100) / 100,
+      cost: row.gas_total_usd + fee + charge,
       fee: Math.round(fee * 100) / 100,
       charge: Math.round(charge * 100) / 100,
       net: Math.round(net * 100) / 100,
@@ -695,58 +696,136 @@
     ]);
   }
 
+  function cash(value, digits = 0) {
+    return (value < 0 ? '−$' : '$') + Math.abs(value).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+
+  function detailTable(name, headings, rows, caption) {
+    var body = rows.map(cells => {
+      var values = cells.map(cell => cell instanceof HTMLTableCellElement ? cell : h('td', null, [cell]));
+      return h('tr', null, values);
+    });
+    return h('table', { class: name }, [
+      caption ? h('caption', { text: caption }) : null,
+      h('thead', null, [h('tr', null, headings.map(label => h('th', { scope: 'col', text: label })))]),
+      h('tbody', null, body),
+    ]);
+  }
+
+  function panel(title, children) {
+    return h('section', { class: 'panel' }, [h('h3', { text: title })].concat(children));
+  }
+
+  function valueBuild(row) {
+    var e = DATA.evidence;
+    var anchor = Math.exp(row.log_implied);
+    var factor = n => '×' + Number(n.toPrecision(11));
+    var weekly = row.change_7d === null ? 'Unreported; neutral carry' : row.change_7d.toFixed(2) + '% vs ' + DATA.median_change_7d.toFixed(2) + '% median';
+    var tested = ['flat multiple ' + times(e.flat.median) + ' LOO', 'grouped median ' + times(e.baseline.median) + ' LOO',
+      'walk-forward fit ' + times(e.heldout.walk_median) + ' on ' + e.walk_test + ' later listings'];
+    e.terms.filter(t => !t.kept && t.loo_median !== null).forEach(t => tested.push(t.term + ' ' + times(t.loo_median) + ' LOO'));
+    e.odds_terms.slice(1, -1).forEach((term, i) => {
+      if (term.brier > e.odds_terms[i].brier) tested.push('odds stopped at ' + term.term + ' (Brier ' + term.brier.toFixed(4) + ')');
+    });
+    return panel('How the figure is made', [
+      detailTable('build-up', ['Step', 'Multiplier', 'Running value', 'Evidence'], [
+        ['TVL', '—', cash(row.tvl_usd), 'Snapshot · ' + DATA.as_of],
+        ['Size curve', factor(anchor / row.tvl_usd), cash(anchor), 'Log-TVL anchor · β ' + e.beta[1].toFixed(4) + '; leave-one-out median miss ' + times(e.heldout.loo_median) + ' vs ' + times(e.flat.median) + ' flat'],
+        ['7-day carry', factor(row.carry), cash(anchor * row.carry), weekly + '; clamp ±' + pct(DATA.carry_cap)],
+        ['If a token launches', '—', cash(row.launch_value_usd), 'Before launch odds'],
+        ['Token odds', factor(row.p_token), cash(anchor * row.carry * row.p_token), 'Brier ' + DATA.odds.brier.toFixed(4) + ' vs ' + DATA.odds.base_brier.toFixed(4) + ' base'],
+        ['Implied value', '—', cash(row.implied_value_usd), 'Launch × odds, rounded to the dollar'],
+      ]),
+      h('p', { class: 'detail-note tested', text: 'Tested, not used: ' + tested.join('; ') + '.' }),
+      h('ol', { class: 'ladder' }, e.odds_terms.map(function (t, i, terms) {
+        var status = i === 0 ? 'baseline' : t.brier <= terms[i - 1].brier ? 'lower Brier' : 'higher Brier';
+        if (i === terms.length - 1) status += '; used for odds';
+        return h('li', { text: t.term + ' · Brier ' + t.brier.toFixed(4) + ' · AUC ' + t.auc.toFixed(4) + ' · ' + status });
+      })),
+    ]);
+  }
+
   function peers(row) {
     var list = DATA.comparables.map(function (c) {
       return { c: c, d: Math.abs(Math.log(c.tvl_usd) - Math.log(row.tvl_usd)), same: c.category === row.category ? 0 : 1 };
-    }).sort(function (a, b) { return a.same - b.same || a.d - b.d || (a.c.slug < b.c.slug ? -1 : 1); }).slice(0, 4);
-    return h('table', null, [
-      h('thead', null, [h('tr', null, [h('th', { text: 'Peer' }), h('th', { class: 'num', text: 'Market cap' }), h('th', { class: 'num', text: 'TVL' })])]),
-      h('tbody', null, list.map(function (item) {
-        return h('tr', null, [h('td', { text: item.c.name }), h('td', { class: 'num', text: money(item.c.mcap_usd) }), h('td', { class: 'num', text: money(item.c.tvl_usd) })]);
-      })),
+    }).sort(function (a, b) { return a.same - b.same || a.d - b.d || (a.c.slug < b.c.slug ? -1 : 1); }).slice(0, 6);
+    var rows = list.map(function ({ c }) {
+      var cap = DATA.evidence.scatter.find(p => p.slug === c.slug).heldout_cap_usd;
+      var ratio = cap / c.mcap_usd;
+      var miss = cap === null ? '—' : '×' + Math.max(ratio, 1 / ratio).toFixed(2) + (ratio >= 1 ? ' over' : ' under');
+      return [c.name, c.category, money(c.tvl_usd), money(c.mcap_usd), times(c.mcap_tvl), cap === null ? '—' : money(cap), miss];
+    });
+    return panel('Nearest priced peers', [detailTable('peer-prices', ['Peer', 'Category', 'TVL', 'Market cap', 'Cap/TVL', 'Held-out model', 'Miss'], rows,
+      'Same category first, then nearest log TVL. Each prediction leaves that peer out of the fit.')]);
+  }
+
+  function farmSensitivity(row, dep, econ) {
+    var anchors = DATA.drop_shares;
+    var low = anchors[0], high = anchors.at(-1);
+    var shares = [low * low / anchors[1], ...anchors, high * high / anchors.at(-2)];
+    var sizes = Object.keys(DATA.plans[row.slug]).map(Number).sort((a, b) => a - b);
+    var mid = (sizes[0] + sizes[1]) / 2;
+    var deps = [...new Set([...sizes, row.deposit_usd, row.min_deposit_usd, mid, sizes[0] / 2])].slice(0, 4).sort((a, b) => a - b);
+    var rows = shares.map(share => [h('th', { scope: 'row', text: Number((share * 100).toFixed(2)) + '%' }), ...deps.map(size => {
+      var cell = economicsAt(row, size, share);
+      var on = size === dep && share === state.share;
+      return h('td', { class: on ? 'on' : '', 'aria-current': on ? 'true' : null }, [cash(cell.net, 2), ' ', pill(verdictOf(cell.net, cell.perHour))]);
+    })]);
+    var requiredDropPool = econ.cost / (dep / (row.tvl_usd + dep));
+    var requiredImplied = requiredDropPool / state.share;
+    function threshold(rate) { return (rate * 100).toFixed(2) + '%' + (rate > 1 ? ' (above 100%)' : ''); }
+    return panel('Verdict at this deposit and drop share', [
+      detailTable('sensitivity', ['Drop share', ...deps.map(n => cash(n))], rows, 'Net after gas, fees and T-bill. Selected: ' + cash(dep) + ' at ' + pct(state.share) + ' drop share.'),
+      h('p', { class: 'detail-note', text: 'Modelled drop ' + cash(econ.drop, 2) + ' − gas ' + cash(row.gas_total_usd, 2) + ' − fees ' + cash(econ.fee, 2) + ' − T-bill ' + cash(econ.charge, 2) + ' = ' + cash(econ.net, 2) + ' net.' }),
+      h('p', { class: 'detail-note break-evens' }, [h('strong', { text: 'Break-evens: ' }), 'drop share ' + threshold(requiredDropPool / row.implied_value_usd) +
+        ' · token odds ' + threshold(requiredImplied / row.launch_value_usd) + ' · launch value ' + (row.p_token ? cash(requiredImplied / row.p_token) : 'unreachable at zero odds') + '.']),
     ]);
+  }
+
+  function planTable(row) {
+    var steps = planSteps(row);
+    var paid = steps.map(s => Math.round(s.committed_gas_usd / row.gas_per_tx_usd));
+    var committed = paid.reduce((sum, tx) => sum + tx, 0);
+    var reserve = Math.round(row.gas_total_usd / row.gas_per_tx_usd) - row.gas_tx_count;
+    var caption = row.primary_chain + ' · ' + cash(row.gas_per_tx_usd, 2) + ' per TX · ' + row.gas_tx_count + ' action TX budgeted + ' + reserve + ' weekly TX reserved';
+    if (committed !== row.gas_tx_count) caption += '; ' + committed + ' committed in the steps';
+    var rows = steps.map((s, i) => [i + 1, whenLabel(s.role, row.hold_days), s.act, s.cost, s.time, paid[i]]);
+    var week = DATA.exit_week;
+    var trigger = week.change_7d === null ? 'No weekly TVL changes reported.' : 'stop adding if TVL falls below ' + cash(row.tvl_usd * (1 + week.change_7d / 100)) +
+      ' (a ' + week.percentile + 'th-percentile weekly drop, ' + week.change_7d.toFixed(2).replace('-', '−') + '%).';
+    return panel('Farm plan', [
+      detailTable('farm-plan', ['#', 'When', 'What to do', 'Cost', 'Hands-on', 'TX'], rows, caption + '. TX counts committed sends only.'),
+      h('p', { class: 'exit-trigger' }, [h('strong', { text: 'Exit trigger: ' }), trigger]),
+    ]);
+  }
+
+  function valueScenarios(row) {
+    function at(tvl = row.tvl_usd, change = row.change_7d, age = row.age_days) {
+      return money(impliedValue(tvl, change, age, row.category));
+    }
+    var age = ageMove(row.age_days), up = tvlMove(row.tvl_usd, true), half = tvlMove(row.tvl_usd, false);
+    var cases = [['As recorded', at()], [up.label, at(up.tvl)], [half.label, at(half.tvl)], ['7D 0%', at(undefined, 0)], [age.label, at(undefined, undefined, age.age)]];
+    var drop = DATA.exit_week.change_7d;
+    if (drop !== null) cases.push(['At the exit trigger', at(row.tvl_usd * (1 + drop / 100))]);
+    return panel('What moves the value', [h('table', { class: 'scenarios', 'aria-label': 'Implied value by scenario' }, [
+      h('tbody', null, cases.map(([label, value], i) => h('tr', { class: i === 0 ? 'as-recorded' : '' }, [
+        h('th', { scope: 'row', text: label }), h('td', { class: 'num', text: value }),
+      ]))),
+    ])]);
   }
 
   function detail(row) {
     var dep = depositOf(row);
     var econ = economics(row, dep);
     var verdict = verdictOf(econ.net, econ.perHour);
-    var e = DATA.evidence;
-    var anchor = Math.exp(e.beta[0] + e.beta[1] * (Math.log(row.tvl_usd) - e.center_log_tvl));
-    var deps = [[1000, '$1k'], [10000, '$10k']];
-    var shares = [0.035, 0.07, 0.14];
-    var saved = state.share;
-    var gridRows = shares.map(function (share) {
-      state.share = share;
-      var cells = deps.map(function (item) {
-        var cell = economics(row, item[0]);
-        var v = verdictOf(cell.net, cell.perHour);
-        var on = Number(state.deposit) === item[0] && saved === share;
-        return h('td', { class: on ? 'on' : '' }, [money(cell.net), ' ', pill(v)]);
-      });
-      state.share = saved;
-      return h('tr', null, [h('th', { text: pct(share) })].concat(cells));
-    });
     var change = row.change_7d === null ? 'no 7-day print' : (row.change_7d > 0 ? '+' : '') + row.change_7d.toFixed(1) + '% over 7 days';
-    var vsBill = verdict === 'FARM'
-      ? 'Net ' + money(econ.net) + ' and ' + money(econ.perHour) + '/h beat the 4% T-bill charge of ' + money(econ.charge) + ' and the $25/h bar, so FARM.'
-      : verdict === 'MARGINAL'
-        ? 'Net ' + money(econ.net) + ' beats the 4% T-bill charge of ' + money(econ.charge) + ' but ' + money(econ.perHour) + '/h is under $25/h, so MARGINAL.'
-        : 'Net ' + money(econ.net) + ' does not cover gas, fees and the 4% T-bill charge of ' + money(econ.charge) + ', so SKIP.';
-    var frac = DATA.exit_tvl_fraction;
-    var tvlDown = impliedValue(row.tvl_usd * frac, row.change_7d, row.age_days, row.category);
-    var flat7 = impliedValue(row.tvl_usd, 0, row.age_days, row.category);
-    var ageShift = ageMove(row.age_days);
-    var aged = impliedValue(row.tvl_usd, row.change_7d, ageShift.age, row.category);
-    var tvlUp = tvlMove(row.tvl_usd, true);
-    var tvlHalf = tvlMove(row.tvl_usd, false);
-    var recorded = impliedValue(row.tvl_usd, row.change_7d, row.age_days, row.category);
-    return h('article', { id: 'main' }, [
+    var vsBill = cash(econ.net, 2) + ' net after gas, fees and the ' + pct(DATA.capital_apr) + ' T-bill · ' + cash(econ.perHour, 2) + '/h on ' + row.work_minutes + ' minutes of work.';
+    return h('article', { id: 'main', class: 'detail-page' }, [
       h('button', { type: 'button', class: 'back', text: 'Back to the board', onclick: function () { go(''); } }),
       h('div', { class: 'detail' }, [
         h('h2', { text: row.name }),
         h('p', { class: 'iv' }, [fn('impliedValue()'), ' ', money(row.implied_value_usd)]),
-        h('p', { class: 'rk', text: '#' + row.rank + ' of ' + DATA.rows.length + ' · rank ' + row.rank_lo + '–' + row.rank_hi + ', p25–p75 of 80 residual-resample draws' }),
+        h('p', { class: 'rk', text: '#' + row.rank + ' of ' + DATA.rows.length + ' · rank ' + row.rank_lo + '–' + row.rank_hi + ', p25–p75 of ' + DATA.rank_draws + ' residual-resample draws' }),
         h('p', { class: 'verdict-line' }, [pill(verdict), ' ', vsBill]),
         h('p', { class: 'facts' }, [
           row.category + ' · ',
@@ -757,70 +836,13 @@
         ]),
       ]),
       h('div', { class: 'detail-stack' }, [
-        h('div', { class: 'detail-left' }, [
-          h('section', { class: 'panel chart-card' }, [
-            h('h3', { text: 'TVL vs market cap' }),
-            scatter(row),
-          ]),
-          h('section', { class: 'panel' }, [
-          h('h3', null, [fn('impliedValue()'), ' / ', fn('oddsOf()')]),
-          h('dl', null, [
-            h('dt', { text: 'Log-TVL anchor' }), h('dd', { text: money(anchor) + ' · β ' + e.beta[0].toFixed(3) + '+' + e.beta[1].toFixed(3) + ' · loo ' + times(e.heldout.loo_median) }),
-            h('dt', { text: '7-day carry, clamp ±25%' }), h('dd', { text: '× ' + row.carry.toFixed(3) }),
-            h('dt', { text: 'If it launches' }), h('dd', { text: money(row.launch_value_usd) }),
-            h('dt', { text: 'Implied' }), h('dd', { text: money(row.implied_value_usd) }),
-          ]),
-          h('ol', { class: 'ladder' }, e.odds_terms.map(function (term, i) {
-            var prev = i === 0 ? term.brier : e.odds_terms[i - 1].brier;
-            var mark = i === 0 ? 'baseline' : (term.brier <= prev ? 'kept' : 'tested, not kept');
-            return h('li', { text: (i ? '+ ' : '') + term.term + ' · ' + mark + ' · Brier ' + term.brier.toFixed(3) + ' · AUC ' + term.auc.toFixed(3) });
-          })),
-        ]),
-        h('section', { class: 'panel' }, [
-          h('h3', { text: 'What moves the value' }),
-          h('table', null, [
-            h('thead', null, [h('tr', null, [h('th', { text: 'Case' }), h('th', { class: 'num', text: 'Implied' })])]),
-            h('tbody', null, [
-              h('tr', { class: 'as-recorded' }, [h('td', { text: 'As recorded' }), h('td', { class: 'num', text: money(recorded) })]),
-              h('tr', null, [h('td', { text: 'TVL −' + Math.round((1 - frac) * 100) + '%' }), h('td', { class: 'num', text: money(tvlDown) })]),
-              h('tr', null, [h('td', { text: tvlUp.label }), h('td', { class: 'num', text: money(impliedValue(tvlUp.tvl, row.change_7d, row.age_days, row.category)) })]),
-              h('tr', null, [h('td', { text: tvlHalf.label }), h('td', { class: 'num', text: money(impliedValue(tvlHalf.tvl, row.change_7d, row.age_days, row.category)) })]),
-              h('tr', null, [h('td', { text: '7D 0%' }), h('td', { class: 'num', text: money(flat7) })]),
-              h('tr', null, [h('td', { text: ageShift.label }), h('td', { class: 'num', text: money(aged) })]),
-            ]),
-          ]),
-        ]),
-        ]),
-        h('section', { class: 'panel plan-panel' }, [
-          h('h3', null, ['Plan ', fn('farmPlan()')]),
-          stepList(row, dep),
-        ]),
-      ]),
-      h('div', { class: 'detail-grid below' }, [
-        h('section', { class: 'panel' }, [
-          h('h3', { text: 'Nearest priced peers' }),
+        h('div', { class: 'detail-column' }, [
+          valueBuild(row),
           peers(row),
+          panel('TVL vs market cap', [scatter(row)]),
         ]),
-        h('section', { class: 'panel' }, [
-          h('h3', { text: 'Verdict at this deposit and drop share' }),
-          h('p', { class: 'muted' }, [money(dep) + ' · ' + pct(state.share) + ' · ', pill(verdict)]),
-          h('table', { class: 'grid3' }, [
-            h('thead', null, [h('tr', null, [h('th', { text: 'Drop share' }), h('th', { text: '$1k' }), h('th', { text: '$10k' })])]),
-            h('tbody', null, gridRows),
-          ]),
-        ]),
-        h('section', { class: 'panel span2' }, [
-          h('h3', { text: 'Net at the selected size' }),
-          h('dl', null, [
-            h('dt', { text: 'Modelled drop' }), h('dd', { text: money(econ.drop) }),
-            h('dt', { text: 'Gas' }), h('dd', { text: money(row.gas_total_usd) }),
-            h('dt', { text: 'Fees' }), h('dd', { text: money(econ.fee) }),
-            h('dt', { text: 'T-bill, 4%' }), h('dd', { text: money(econ.charge) }),
-            h('dt', { text: 'Net' }), h('dd', { text: money(econ.net) }),
-            h('dt', { text: 'Net/hour' }), h('dd', { text: money(econ.perHour) }),
-            h('dt', { text: 'Verdict' }), h('dd', null, [pill(verdict)]),
-          ]),
-        ]),
+        h('div', { class: 'detail-column' }, [farmSensitivity(row, dep, econ), planTable(row)]),
+        valueScenarios(row),
       ]),
     ]);
   }
