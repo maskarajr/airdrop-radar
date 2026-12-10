@@ -495,6 +495,8 @@
     ], 'span7');
   }
 
+  // Percent change: two decimals when it would round to 0.0%, and '<0.01%' below that, so no signed zero prints.
+  function changeText(p) { return p !== 0 && Math.abs(p) < 0.01 ? '<0.01%' : signed(p, p !== 0 && Math.abs(p) < 0.05 ? 2 : 1) + '%'; }
   function valueSensitivity(r) {
     var base = impliedValue(r.tvl_usd, r.change_7d, r.age_days, r.category);
     var frac = D.exit_tvl_fraction;
@@ -510,7 +512,7 @@
         if (c[1] === null) return h('tr', null, [td(c[0]), td('—', 'num'), td('no listing date', 'num dim')]);
         var d = c[1] - base;
         return h('tr', { class: i ? null : 'total' }, [td(c[0]), td(money(c[1]), 'num'),
-          td(i ? signed(d / base * 100, d !== 0 && Math.abs(d / base * 100) < 0.05 ? 2 : 1) + '% (' + (d < 0 ? '−' : '+') + money(Math.abs(d)) + ')' : '—', 'num ' + (d > 0 ? 'up' : d < 0 ? 'down' : ''))]);
+          td(i ? changeText(d / base * 100) + ' (' + (d < 0 ? '−' : '+') + money(Math.abs(d)) + ')' : '—', 'num ' + (d > 0 ? 'up' : d < 0 ? 'down' : ''))]);
       })),
       h('p', { class: 'say', text: 'Each line reruns impliedValue() in this page with one input changed and the rest as recorded.' }),
     ]);
