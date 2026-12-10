@@ -48,7 +48,6 @@
     });
     return node;
   }
-  // The namespace is built from char codes so the source holds no URL scheme.
   var SVGNS = 'http' + String.fromCharCode(58, 47, 47) + 'www.w3.org/2000/svg';
   function svgNode(name, attrs, kids) {
     var node = document.createElementNS(SVGNS, name);
@@ -199,7 +198,7 @@
       ['Out-of-sample miss', times(EV.heldout.loo_median), 'Median miss on held-out traded tokens. A flat multiple misses by ' + times(EV.flat.median) + '.'],
       ['Range honesty', Math.round(EV.band_coverage * 100) + '%', 'Held-out tokens inside their p25–p75 range. 50% means the range is honest.'],
       ['Token-odds Brier', o.brier.toFixed(3), 'Error on the held-out half; the base rate alone scores ' + o.base_brier.toFixed(3) + '. AUC ' + o.auc.toFixed(2) + '.'],
-      ['Value terms kept', '2 of 4', 'Fitted TVL slope and 7-day carry. Flat and category multiples miss more.'],
+      valueTermsTile(),
       ['Worth farming at $10k', String(TALLY0.FARM), 'Net ≥ $' + BAR + '/hour at a 7% drop share. ' + TALLY0.MARGINAL + ' marginal, ' + TALLY0.SKIP + ' skip.'],
       ['Watchlist', AUDIT.watch + '/' + D.watchlist.length, 'Every named watchlist protocol is on the board, ranked by the same formula.'],
     ];
@@ -263,17 +262,28 @@
     }));
   }
 
-  function valueTerms() {
-    var kept = EV.kept.indexOf('log TVL') >= 0;
-    var rows = [
-      ['Category median multiple', times(EV.baseline.median), false],
-      ['Flat multiple (cap moves 1:1 with TVL)', times(EV.flat.median), false],
-      ['Fitted TVL slope, β ' + EV.beta[1].toFixed(2), times(EV.heldout.loo_median), kept],
-      ['7-day carry, clamped ±25%', 'applied after the fit', true],
+  // Value-model terms in the order tried; miss is the held-out median miss (null: applied after the fit, not scored).
+  function valueTermRows() {
+    return [
+      { term: 'Category median multiple', short: 'category', miss: EV.baseline.median, kept: false },
+      { term: 'Flat multiple (cap moves 1:1 with TVL)', short: 'flat', miss: EV.flat.median, kept: false },
+      { term: 'Fitted TVL slope, β ' + EV.beta[1].toFixed(2), short: 'Fitted TVL slope', miss: EV.heldout.loo_median, kept: EV.kept.indexOf('log TVL') >= 0 },
+      { term: '7-day carry, clamped ±25%', short: '7-day carry', miss: null, kept: true },
     ];
+  }
+  function valueTermsTile() {
+    var rows = valueTermRows();
+    var kept = rows.filter(function (r) { return r.kept; }).map(function (r) { return r.short; });
+    // Dropped terms read closest miss first.
+    var dropped = rows.filter(function (r) { return !r.kept; }).sort(function (a, b) { return a.miss - b.miss; }).map(function (r) { return r.short; }).join(' and ');
+    var line = kept.join(' and ') + '.' + (dropped ? ' ' + dropped.charAt(0).toUpperCase() + dropped.slice(1) + ' multiples miss more.' : '');
+    return ['Value terms kept', kept.length + ' of ' + rows.length, line];
+  }
+
+  function valueTerms() {
     return panel('Value model · terms tried in order', [
-      table('mini', ['Term', th('Held-out miss', 'num'), 'Status'], rows.map(function (r) {
-        return h('tr', null, [td(r[0]), td(r[1], 'num'), h('td', null, [r[2] ? tag('kept', 'ok') : tag('not kept', 'no')])]);
+      table('mini', ['Term', th('Held-out miss', 'num'), 'Status'], valueTermRows().map(function (r) {
+        return h('tr', null, [td(r.term), td(r.miss === null ? 'applied after the fit' : times(r.miss), 'num'), h('td', null, [r.kept ? tag('kept', 'ok') : tag('not kept', 'no')])]);
       })),
       h('p', { class: 'say', text: 'The fitted slope cuts the median held-out miss from ' + times(EV.flat.median) + ' to ' + times(EV.heldout.loo_median) + ', and still wins on a walk-forward split (' + times(EV.heldout.walk_median) + ' vs ' + times(EV.baseline.walk_median) + '). The flat and category multiples miss by more, so they are dropped; the carry is a bounded one-week trend, not a fitted term.' }),
     ]);
