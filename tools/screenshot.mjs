@@ -147,10 +147,9 @@ try {
   })()`);
   await shot('2-detail.jpg');
 
-  // 3. Filtered: FARM, category Lending, sorted by net/hour, high to low.
+  // 3. Filtered: category Lending, every verdict, sorted by net/hour, high to low.
   await evalJs(`location.hash = ''`);
   await settle();
-  await evalJs(`document.querySelector('[data-verdict="FARM"]').click()`);
   await evalJs(`var c = document.getElementById('category'); c.value = 'Lending'; c.dispatchEvent(new Event('change'));`);
   await evalJs(`Array.from(document.querySelectorAll('.sort')).find((b) => b.textContent.indexOf('Net/hour') === 0).click()`);
   await settle();
@@ -158,7 +157,7 @@ try {
     var t = document.body.textContent, on = document.querySelector('.sort.on');
     var rows = document.querySelectorAll('table.board tbody tr.row').length;
     return {
-      chips: document.querySelectorAll('.chip').length >= 3,
+      chips: document.querySelectorAll('.chip').length >= 2,
       count: t.indexOf(rows + ' of ' + window.RADAR.rows.length + ' rows') >= 0,
       arrow: !!on && on.textContent === 'Net/hour ▼',
       rows: rows >= 4,

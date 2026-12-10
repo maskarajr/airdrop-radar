@@ -50,7 +50,7 @@
   }
   // The namespace is built from char codes so the source holds no URL scheme.
   var SVGNS = 'http' + String.fromCharCode(58, 47, 47) + 'www.w3.org/2000/svg';
-  function se(name, attrs, kids) {
+  function svgNode(name, attrs, kids) {
     var node = document.createElementNS(SVGNS, name);
     Object.keys(attrs || {}).forEach(function (k) {
       if (k === 'text') node.textContent = attrs[k];
@@ -59,7 +59,7 @@
     (kids || []).forEach(function (kid) { if (kid) node.append(kid); });
     return node;
   }
-  function fn(name) { return h('code', { class: 'fn', text: name }); }
+  function codeName(name) { return h('code', { class: 'fn', text: name }); }
   function tag(text, kind) { return h('span', { class: 'tag ' + kind, text: text }); }
   var VK = { FARM: 'ok', MARGINAL: 'mid', SKIP: 'no' };
   function pill(v) { return tag(v, VK[v]); }
@@ -119,15 +119,19 @@
   }
 
   // Farm maths: modelled drop net of gas, fees and a 4% T-bill on the capital.
-  function econ(row, dep, share) {
+  function economicsAt(row, dep, share) {
     var drop = row.implied_value_usd * share * dep / (row.tvl_usd + dep);
     var fee = dep * row.fee_rate;
     var bill = dep * 0.04 * row.hold_days / 365;
     var net = drop - row.gas_total_usd - fee - bill;
     var hour = row.work_minutes > 0 ? net / (row.work_minutes / 60) : 0;
-    return { drop: drop, fee: fee, bill: bill, net: net, hour: hour, v: net > 0 && hour >= BAR ? 'FARM' : net > 0 ? 'MARGINAL' : 'SKIP' };
+    return { drop: drop, fee: fee, bill: bill, net: net, hour: hour, v: verdictOf(net, hour) };
   }
-  function live(row) { return econ(row, Number(state.deposit), state.share); }
+  function verdictOf(net, perHour) {
+    if (net > 0 && perHour >= BAR) return 'FARM';
+    return net > 0 ? 'MARGINAL' : 'SKIP';
+  }
+  function selectedEconomics(row) { return economicsAt(row, Number(state.deposit), state.share); }
 
   function audit() {
     var rows = D.rows;
@@ -147,17 +151,17 @@
   var AUDIT = audit();
   function defaultTally() {
     var t = { FARM: 0, MARGINAL: 0, SKIP: 0 };
-    D.rows.forEach(function (row) { t[econ(row, DEP0, SHARE0).v] += 1; });
+    D.rows.forEach(function (row) { t[economicsAt(row, DEP0, SHARE0).v] += 1; });
     return t;
   }
   var TALLY0 = defaultTally();
 
-  function go(hash) {
+  function navigate(hash) {
     if ((location.hash.replace(/^#/, '') || '') === hash) { render(); return; }
     location.hash = hash;
   }
   function route() { return decodeURIComponent(location.hash.replace(/^#/, '')); }
-  function rowBy(slug) {
+  function rowBySlug(slug) {
     for (var i = 0; i < D.rows.length; i += 1) if (D.rows[i].slug === slug) return D.rows[i];
     return null;
   }
@@ -185,7 +189,7 @@
         ' (TVL × fitted size multiple × 7-day carry) × ', h('b', { text: 'token odds' }),
         ' (from peers with the same years without a token, 7-day trend, TVL band and category).',
       ]),
-      h('p', { class: 'sub' }, ['Every coefficient is fitted on this snapshot: size slope β = ' + EV.beta[1].toFixed(3) + ' on ' + EV.comparable_count + ' traded tokens; odds from ' + o.train + ' protocols, scored on ' + o.test + ' held out. Recomputed below by ', fn('impliedValue()'), '.']),
+      h('p', { class: 'sub' }, ['Every coefficient is fitted on this snapshot: size slope β = ' + EV.beta[1].toFixed(3) + ' on ' + EV.comparable_count + ' traded tokens; odds from ' + o.train + ' protocols, scored on ' + o.test + ' held out. Recomputed below by ', codeName('impliedValue()'), '.']),
     ]);
   }
 
@@ -209,26 +213,37 @@
     ['Records a token · no price', 'c4'], ['Set aside · CEX', 'c5'], ['Set aside · bridge', 'c6'], ['Set aside · liquid staking', 'c7'], ['Set aside · wrapped or versioned', 'c8'],
   ];
   var ASIDE = { CEX: 4, Bridge: 5, 'Liquid staking': 6, Wrapper: 7, 'Wrapped or versioned': 7 };
-  function segOf(p) {
-    if (p[4] === 'Ranked') { var r = rowBy(p[0]); return r && r.watchlist ? 0 : 1; }
+  function ledgerSegment(p) {
+    if (p[4] === 'Ranked') { var r = rowBySlug(p[0]); return r && r.watchlist ? 0 : 1; }
     if (p[4] === 'Records a token') return p[5] > 0 ? 2 : 3;
     return ASIDE[p[4]] === undefined ? 7 : ASIDE[p[4]];
   }
+  function setAsideReason(p) { return p[4] === 'Wrapper' ? 'Wrapped or versioned' : p[4]; }
   function accounting() {
     var counts = SEG.map(function () { return 0; });
-    D.all.forEach(function (p) { counts[segOf(p)] += 1; });
+    D.all.forEach(function (p) { counts[ledgerSegment(p)] += 1; });
     var total = D.all.length;
-    var aside = D.all.filter(function (p) { return segOf(p) >= 4; });
-    var named = aside.slice(0, 4).map(function (p) { return p[1] + ' ' + money(p[2]) + ' (' + p[4] + ')'; }).join(' · ');
+    // D.all is sorted by TVL, largest first, so the first twelve set-asides are the largest.
+    var aside = D.all.filter(function (p) { return ledgerSegment(p) >= 4; });
+    var top = aside.slice(0, 12);
+    var half = Math.ceil(top.length / 2);
+    function cells(p, n) { return p ? [td(String(n), 'num dim'), td(p[1], 'name'), td(money(p[2]), 'num'), td(setAsideReason(p), 'dim')] : []; }
+    var rows = top.slice(0, half).map(function (p, i) { return h('tr', null, cells(p, i + 1).concat(cells(top[i + half], i + half + 1))); });
     return h('section', { class: 'panel acct' }, [
-      h('h3', null, ['Every protocol accounted for ', h('span', { class: 'cnt', text: total + ' in the snapshot' })]),
-      h('div', { class: 'stack', role: 'img', 'aria-label': 'All ' + total + ' protocols by status' }, counts.map(function (n, i) {
-        return h('i', { class: SEG[i][1], style: 'flex:' + n, title: SEG[i][0] + ' ' + n });
-      })),
-      h('ul', { class: 'legend' }, counts.map(function (n, i) {
-        return h('li', null, [h('i', { class: SEG[i][1] }), SEG[i][0] + ' ', h('b', { text: String(n) })]);
-      })),
-      h('p', { class: 'say' }, [h('b', { text: 'Largest set aside: ' }), named + '. ' + aside.length + ' exchanges, bridges, staking wrappers and versioned pools record no token but are not pre-token protocols, so they are not ranked.']),
+      h('div', null, [
+        h('h3', null, ['Every protocol accounted for ', h('span', { class: 'cnt', text: total + ' in the snapshot' })]),
+        h('div', { class: 'stack', role: 'img', 'aria-label': 'All ' + total + ' protocols by status' }, counts.map(function (n, i) {
+          return h('i', { class: SEG[i][1], style: 'flex:' + n, title: SEG[i][0] + ' ' + n });
+        })),
+        h('ul', { class: 'legend' }, counts.map(function (n, i) {
+          return h('li', null, [h('i', { class: SEG[i][1] }), SEG[i][0] + ' ', h('b', { text: String(n) })]);
+        })),
+      ]),
+      h('div', null, [
+        h('h3', { text: 'Never ranked: the ' + top.length + ' largest set-asides' }),
+        table('mini never', ['#', 'Protocol', th('TVL', 'num'), 'Reason', '#', 'Protocol', th('TVL', 'num'), 'Reason'], rows),
+        h('p', { class: 'say', text: 'These ' + aside.length + ' record no token in DefiLlama, but they are exchange custody, bridges and wrapped or staked receipts of assets that already trade, so a radar that ranks them is ranking things that will not launch.' }),
+      ]),
     ]);
   }
 
@@ -236,7 +251,7 @@
     var a = AUDIT;
     var n = D.rows.length;
     var checks = [
-      [a.recomputed === n, [a.recomputed + '/' + n + ' values recomputed in this page by ', fn('impliedValue()')]],
+      [a.recomputed === n, [a.recomputed + '/' + n + ' values recomputed in this page by ', codeName('impliedValue()')]],
       [a.ranks, ['ranks 1–' + n + ' in order']],
       [a.order, ['values never rise']],
       [a.watch === D.watchlist.length, ['watchlist ' + a.watch + '/' + D.watchlist.length]],
@@ -266,17 +281,18 @@
 
   function oddsTerms() {
     var t = EV.odds_terms;
-    var best = t[1] ? t[1].brier : t[0].brier;
+    var last = t[t.length - 1];
+    var worst = t.slice(1).reduce(function (m, x) { return x.brier > m.brier ? x : m; }, t[1]);
     return panel('Token odds · terms tried in order', [
       table('mini', ['Term', th('Brier', 'num'), th('AUC', 'num'), th('vs prior', 'num'), 'Status'], t.map(function (term, i) {
         var d = i ? term.brier - t[i - 1].brier : 0;
+        var badge = !i ? tag('baseline', 'neutral') : d < 0 ? tag('kept', 'ok') : tag('in model · shrunk', 'mid');
         return h('tr', null, [
           td((i ? '+ ' : '') + term.term), td(term.brier.toFixed(3), 'num'), td(term.auc.toFixed(3), 'num'),
-          td(i ? signed(d, 3) : '—', 'num ' + (d < 0 ? 'up' : d > 0 ? 'down' : '')),
-          h('td', null, [i ? tag('kept', 'ok') : tag('baseline', 'neutral')]),
+          td(i ? signed(d, 3) : '—', 'num ' + (d < 0 ? 'up' : d > 0 ? 'down' : '')), h('td', null, [badge]),
         ]);
       })),
-      h('p', { class: 'say', text: 'Years without a token does most of the work: Brier ' + t[0].brier.toFixed(3) + ' to ' + best.toFixed(3) + '. The trend, TVL and category cells stay in the hierarchy but are shrunk toward that years cell; on the held-out half they add a little error, so the final odds still beat the base rate by ' + (D.odds.base_brier - D.odds.brier).toFixed(3) + '.' }),
+      h('p', { class: 'say', text: 'Years without a token cuts the Brier score from ' + t[0].brier.toFixed(3) + ' (base rate) to ' + t[1].brier.toFixed(3) + '. The 7-day and TVL cells stay in the model, shrunk toward the years cell, and cost a little on the held-out half (up to ' + worst.brier.toFixed(3) + '). Category gives some back (' + last.brier.toFixed(3) + '). The final odds still beat the base rate by ' + (D.odds.base_brier - D.odds.brier).toFixed(3) + '.' }),
     ]);
   }
 
@@ -287,7 +303,7 @@
       ['comps', 'Token already trades · ' + D.comparables.length + ' comparables, not ranked'],
       ['model', 'Model & validation'],
     ].map(function (t) {
-      return h('button', { type: 'button', role: 'tab', 'aria-selected': String(active === t[0]), text: t[1], onclick: function () { go(t[0]); } });
+      return h('button', { type: 'button', role: 'tab', 'aria-selected': String(active === t[0]), text: t[1], onclick: function () { navigate(t[0]); } });
     }));
   }
 
@@ -296,7 +312,7 @@
     if (state.watch && !row.watchlist) return false;
     if (state.category && row.category !== state.category) return false;
     if (state.chain && row.chains.indexOf(state.chain) < 0) return false;
-    if (skip !== 'verdict' && state.verdict && live(row).v !== state.verdict) return false;
+    if (skip !== 'verdict' && state.verdict && selectedEconomics(row).v !== state.verdict) return false;
     var q = state.q.trim().toLowerCase();
     return !q || (row.name + ' ' + row.category + ' ' + row.chains.join(' ')).toLowerCase().indexOf(q) >= 0;
   }
@@ -304,7 +320,7 @@
     rank: function (r) { return r.rank; }, tvl: function (r) { return r.tvl_usd; },
     change: function (r) { return r.change_7d === null ? -1e18 : r.change_7d; }, age: function (r) { return r.age_days === null ? -1 : r.age_days; },
     odds: function (r) { return r.p_token; }, launch: function (r) { return r.launch_value_usd; }, implied: function (r) { return r.implied_value_usd; },
-    net: function (r) { return live(r).net; }, hour: function (r) { return live(r).hour; },
+    net: function (r) { return selectedEconomics(r).net; }, hour: function (r) { return selectedEconomics(r).hour; },
   };
   function rowsShown() {
     var key = KEYS[state.sort.key];
@@ -329,7 +345,7 @@
   }
   function sortTh(label, key, cls) { return h('th', { class: (cls || 'num') + (state.sort.key === key ? ' sorted' : '') }, [sortBtn(label, key)]); }
 
-  function seg(items, cur, set, attr) {
+  function segmentButtons(items, cur, set, attr) {
     return h('div', { class: 'seg' }, items.map(function (it) {
       var a = { type: 'button', 'aria-pressed': String(cur === it[0]), text: it[1], onclick: function () { set(it[0]); render(); } };
       a[attr] = String(it[0]);
@@ -341,18 +357,18 @@
       return h('option', { value: v, text: v, selected: v === cur ? 'selected' : null });
     })))]);
   }
-  function uniq(f) {
+  function valuesByCount(f) {
     var n = {};
     D.rows.forEach(function (r) { [].concat(f(r)).forEach(function (v) { n[v] = (n[v] || 0) + 1; }); });
     return Object.keys(n).sort(function (a, b) { return n[b] - n[a] || (a < b ? -1 : 1); });
   }
-  var CATS = uniq(function (r) { return r.category; });
-  var CHAINS = uniq(function (r) { return r.chains; });
+  var CATS = valuesByCount(function (r) { return r.category; });
+  var CHAINS = valuesByCount(function (r) { return r.chains; });
 
   function controls(rows) {
     var t = { FARM: 0, MARGINAL: 0, SKIP: 0 };
     var pool = D.rows.filter(function (r) { return matches(r, 'verdict'); });
-    pool.forEach(function (r) { t[live(r).v] += 1; });
+    pool.forEach(function (r) { t[selectedEconomics(r).v] += 1; });
     var chips = [];
     function chip(text, clear) { chips.push(h('button', { type: 'button', class: 'chip', text: text + ' ×', 'aria-label': 'Remove filter ' + text, onclick: function () { clear(); render(); } })); }
     if (state.verdict) chip('Verdict: ' + state.verdict, function () { state.verdict = ''; });
@@ -366,15 +382,15 @@
     rows.forEach(function (r) { tvl += r.tvl_usd; imp += r.implied_value_usd; });
     return h('section', { class: 'controls' }, [
       h('div', { class: 'crow' }, [
-        seg([['', 'All ' + pool.length], ['FARM', 'FARM ' + t.FARM], ['MARGINAL', 'MARGINAL ' + t.MARGINAL], ['SKIP', 'SKIP ' + t.SKIP]], state.verdict, function (v) { state.verdict = v; }, 'data-verdict'),
+        segmentButtons([['', 'All ' + pool.length], ['FARM', 'FARM ' + t.FARM], ['MARGINAL', 'MARGINAL ' + t.MARGINAL], ['SKIP', 'SKIP ' + t.SKIP]], state.verdict, function (v) { state.verdict = v; }, 'data-verdict'),
         select('category', 'Category', CATS, state.category, function (v) { state.category = v; }),
         select('chain', 'Chain', CHAINS, state.chain, function (v) { state.chain = v; }),
         h('label', { class: 'field check-f' }, [h('input', { id: 'watch', type: 'checkbox', checked: state.watch ? 'checked' : null, onchange: function (ev) { state.watch = ev.target.checked; render(); } }), 'Watchlist only']),
         h('input', { id: 'q', type: 'search', placeholder: 'Search name, category, chain', 'aria-label': 'Search', value: state.q, oninput: function (ev) { state.q = ev.target.value; render(); } }),
       ]),
       h('div', { class: 'crow' }, [
-        h('span', { class: 'field' }, [h('span', { text: 'Deposit' }), seg([['1000', '$1k'], ['10000', '$10k']], state.deposit, function (v) { state.deposit = v; }, 'data-dep')]),
-        h('span', { class: 'field' }, [h('span', { text: 'Drop share' }), seg([[0.035, '3.5%'], [0.07, '7%'], [0.14, '14%']], state.share, function (v) { state.share = v; }, 'data-share')]),
+        h('span', { class: 'field' }, [h('span', { text: 'Deposit' }), segmentButtons([['1000', '$1k'], ['10000', '$10k']], state.deposit, function (v) { state.deposit = v; }, 'data-dep')]),
+        h('span', { class: 'field' }, [h('span', { text: 'Drop share' }), segmentButtons([[0.035, '3.5%'], [0.07, '7%'], [0.14, '14%']], state.share, function (v) { state.share = v; }, 'data-share')]),
       ].concat(chips, [
         chips.length ? h('button', { type: 'button', id: 'reset', class: 'link', text: 'Clear all', onclick: function () { state = fresh(); render(); } }) : null,
         h('span', { class: 'shown' }, [h('b', { text: rows.length + ' of ' + D.rows.length + ' rows' }), ' · ' + money(tvl) + ' TVL · ' + money(imp) + ' implied']),
@@ -385,17 +401,17 @@
 
   var LO = Math.log(Math.min.apply(null, D.rows.map(function (r) { return Math.max(1, r.low_value_usd); })));
   var HI = Math.log(Math.max.apply(null, D.rows.map(function (r) { return r.high_value_usd; })));
-  function at(v) { return ((Math.log(Math.max(1, v)) - LO) / (HI - LO) * 100).toFixed(1) + '%'; }
+  function rangePosition(v) { return ((Math.log(Math.max(1, v)) - LO) / (HI - LO) * 100).toFixed(1) + '%'; }
   function rangeBar(r) {
     return h('div', { class: 'rbar', title: 'p25–p75 ' + money(r.low_value_usd) + '–' + money(r.high_value_usd) }, [
-      h('span', { style: 'left:' + at(r.low_value_usd) + ';right:calc(100% - ' + at(r.high_value_usd) + ')' }),
-      h('i', { style: 'left:' + at(r.implied_value_usd) }),
+      h('span', { style: 'left:' + rangePosition(r.low_value_usd) + ';right:calc(100% - ' + rangePosition(r.high_value_usd) + ')' }),
+      h('i', { style: 'left:' + rangePosition(r.implied_value_usd) }),
     ]);
   }
   function oddsBar(p) {
     return h('div', { class: 'odds' }, [h('span', { class: 'obar' }, [h('i', { style: 'width:' + Math.round(p * 100) + '%' })]), pct(p)]);
   }
-  function tier(row) {
+  function tierTag(row) {
     if (row.watchlist) return tag('Watchlist', 'accent');
     return row.tvl_usd < D.floor_usd ? tag('Early', 'neutral') : null;
   }
@@ -403,17 +419,17 @@
   function board() {
     var rows = rowsShown();
     var body = rows.map(function (r) {
-      var e = live(r);
-      return h('tr', { class: 'row', tabindex: '0', onclick: function () { go(r.slug); }, onkeydown: function (ev) { if (ev.key === 'Enter') go(r.slug); } }, [
+      var e = selectedEconomics(r);
+      return h('tr', { class: 'row', tabindex: '0', onclick: function () { navigate(r.slug); }, onkeydown: function (ev) { if (ev.key === 'Enter') navigate(r.slug); } }, [
         h('td', { class: 'num rk' }, [h('b', { text: String(r.rank) }), h('small', { text: r.rank_lo + '–' + r.rank_hi })]),
-        h('td', { class: 'proto' }, [h('div', null, [h('a', { href: '#' + r.slug, class: 'name', text: r.name }), ' ', tier(r)]), h('small', { text: r.category + ' · ' + r.primary_chain })]),
+        h('td', { class: 'proto' }, [h('div', null, [h('a', { href: '#' + r.slug, class: 'name', text: r.name }), ' ', tierTag(r)]), h('small', { text: r.category + ' · ' + r.primary_chain })]),
         td(money(r.tvl_usd), 'num'),
         td(change7(r.change_7d), 'num ' + (r.change_7d > 0 ? 'up' : r.change_7d < 0 ? 'down' : '')),
         td(ageText(r.age_days), 'num'),
         h('td', { class: 'num' }, [oddsBar(r.p_token)]),
         td(money(r.launch_value_usd), 'num'),
         h('td', { class: 'num imp' }, [h('b', { text: money(r.implied_value_usd) }), rangeBar(r)]),
-        h('td', { class: 'farm' }, [h('div', null, [pill(e.v), ' ', h('b', { class: e.net > 0 ? 'up' : 'down', text: money(e.net) }), h('span', { class: 'ph', text: ' · ' + money(e.hour) + '/h' })]), h('small', { text: r.hold_days + ' d · ' + D.plans[r.slug][planKey()].length + ' steps' })]),
+        h('td', { class: 'farm' }, [h('div', null, [pill(e.v), ' ', h('b', { class: e.net > 0 ? 'up' : 'down', text: money(e.net) }), h('span', { class: 'ph', text: ' · ' + money(e.hour) + '/h' })]), h('small', { class: 'math', text: 'drop ' + money(e.drop) + ' − gas+fees ' + money(r.gas_total_usd + e.fee) + ' − T-bill ' + money(e.bill) }), h('small', { text: r.hold_days + ' d · ' + planSteps(r).length + ' steps' })]),
       ]);
     });
     return h('div', { id: 'main' }, [
@@ -423,30 +439,30 @@
         sortTh('If it launches', 'launch'), sortTh('Implied value', 'implied'),
         h('th', { class: 'farm' + (state.sort.key === 'net' || state.sort.key === 'hour' ? ' sorted' : '') }, ['Farm: ', sortBtn('Net', 'net'), ' / ', sortBtn('Net/hour', 'hour')]),
       ], body) : h('p', { class: 'empty', text: 'No row matches these filters. Remove a chip or press Clear all.' }),
-      state.verdict === 'FARM' ? marginals() : null,
+      state.verdict === 'FARM' || state.sort.key === 'hour' ? marginals() : null,
     ]);
   }
 
   function marginals() {
-    var near = D.rows.filter(function (r) { return matches(r, 'verdict') && live(r).v === 'MARGINAL'; })
-      .sort(function (a, b) { return live(b).hour - live(a).hour; }).slice(0, 5);
+    var near = D.rows.filter(function (r) { return matches(r, 'verdict') && selectedEconomics(r).v === 'MARGINAL'; })
+      .sort(function (a, b) { return selectedEconomics(b).hour - selectedEconomics(a).hour; }).slice(0, 5);
     if (!near.length) return null;
     return panel('Closest marginals · just miss the FARM bar', [
       table('mini', ['Protocol', th('Net', 'num'), th('Net/hour', 'num'), 'Hurdle it fails'], near.map(function (r) {
-        var e = live(r);
-        return h('tr', { class: 'row', onclick: function () { go(r.slug); } }, [td(r.name), td(money(e.net), 'num up'), td(money(e.hour), 'num down'),
+        var e = selectedEconomics(r);
+        return h('tr', { class: 'row', onclick: function () { navigate(r.slug); } }, [td(r.name), td(money(e.net), 'num up'), td(money(e.hour), 'num down'),
           td('Pays, but ' + money(e.hour) + '/h is under the $' + BAR + '/h bar: it needs ' + money((BAR - e.hour) * r.work_minutes / 60) + ' more net for ' + r.work_minutes + ' min of work.')]);
       })),
     ], 'marg');
   }
-  function planKey() { return state.deposit === '1000' ? '1000' : '10000'; }
+  function planSteps(row) { return D.plans[row.slug][state.deposit === '1000' ? '1000' : '10000']; }
 
   // ---------- detail ----------
   var YB = { 'under-1y': 'under 1 year', '1y': '1–2 years', '2y': '2–3 years', '3y-plus': '3+ years', unknown: 'unknown age' };
   var GB = { down: 'falling (≤ −10% 7d)', flat: 'flat 7d', up: 'rising (≥ +10% 7d)', missing: 'no 7-day print' };
   var TB = { '50-100m': '$50–100M', '100-250m': '$100–250M', '250m-1b': '$250M–1B', 'over-1b': 'over $1B' };
 
-  function made(r) {
+  function valueBuildUp(r) {
     var size = sizeValue(r.tvl_usd);
     var carry = carryOf(r.change_7d, D.median_change_7d);
     var launch = size * carry;
@@ -468,6 +484,27 @@
     ], 'span7');
   }
 
+  function valueSensitivity(r) {
+    var base = impliedValue(r.tvl_usd, r.change_7d, r.age_days, r.category);
+    var frac = D.exit_tvl_fraction;
+    var cases = [
+      ['As recorded', base],
+      ['TVL −' + Math.round((1 - frac) * 100) + '%', impliedValue(r.tvl_usd * frac, r.change_7d, r.age_days, r.category)],
+      ['TVL ×2', impliedValue(r.tvl_usd * 2, r.change_7d, r.age_days, r.category)],
+      ['7-day change at 0%', impliedValue(r.tvl_usd, 0, r.age_days, r.category)],
+      ['One more year without a token', r.age_days === null ? null : impliedValue(r.tvl_usd, r.change_7d, r.age_days + 365, r.category)],
+    ];
+    return panel('What moves the value', [
+      table('mini', ['Case', th('Implied value', 'num'), th('Change', 'num')], cases.map(function (c, i) {
+        if (c[1] === null) return h('tr', null, [td(c[0]), td('—', 'num'), td('no listing date', 'num dim')]);
+        var d = c[1] - base;
+        return h('tr', { class: i ? null : 'total' }, [td(c[0]), td(money(c[1]), 'num'),
+          td(i ? signed(d / base * 100, 1) + '% (' + (d < 0 ? '−' : '+') + money(Math.abs(d)) + ')' : '—', 'num ' + (d > 0 ? 'up' : d < 0 ? 'down' : ''))]);
+      })),
+      h('p', { class: 'say', text: 'Each line reruns impliedValue() in this page with one input changed and the rest as recorded.' }),
+    ]);
+  }
+
   function peers(r) {
     var L = EV.line;
     var list = D.comparables.map(function (c) {
@@ -484,9 +521,9 @@
     ], 'span5');
   }
 
-  function verdictPanel(r) {
+  function farmVerdict(r) {
     var dep = Number(state.deposit);
-    var e = econ(r, dep, state.share);
+    var e = economicsAt(r, dep, state.share);
     var why = e.v === 'FARM'
       ? 'Pays: net ' + money(e.net) + ' and ' + money(e.hour) + '/h clear the $' + BAR + '/h bar.'
       : e.v === 'MARGINAL'
@@ -503,7 +540,7 @@
       ].reduce(function (a, x) { return a.concat([h('dt', { text: x[0] }), h('dd', { text: x[1] })]); }, [])),
       table('mini grid', [th('Drop share'), th('$1k deposit', 'num'), th('$10k deposit', 'num')], shares.map(function (s) {
         return h('tr', null, [th(pct(s))].concat(deps.map(function (d) {
-          var c = econ(r, d, s);
+          var c = economicsAt(r, d, s);
           var on = d === dep && s === state.share;
           return h('td', { class: 'num ' + (c.net > 0 ? 'pos' : 'neg') + (on ? ' on' : '') }, [money(c.net) + ' ', pill(c.v)]);
         })));
@@ -511,7 +548,7 @@
     ], 'span5');
   }
 
-  function txOf(cost) {
+  function txCount(cost) {
     if (!/gas|on-chain/.test(cost)) return '0';
     return /if you send/.test(cost) ? '0–1' : '1';
   }
@@ -523,12 +560,12 @@
     if (role === 'close') return 'Day ' + hold;
     return 'Each move';
   }
-  function planPanel(r) {
-    var steps = D.plans[r.slug][planKey()];
+  function farmPlanTable(r) {
+    var steps = planSteps(r);
     var dep = Number(state.deposit);
-    var e = econ(r, dep, state.share);
+    var e = economicsAt(r, dep, state.share);
     var body = steps.map(function (s, i) {
-      return h('tr', null, [td(String(i + 1), 'num dim'), td(whenLabel(s.role, r.hold_days)), td(s.act, 'act'), td(s.cost), td(s.time), td(txOf(s.cost), 'num')]);
+      return h('tr', null, [td(String(i + 1), 'num dim'), td(whenLabel(s.role, r.hold_days)), td(s.act, 'act'), td(s.cost), td(s.time), td(txCount(s.cost), 'num')]);
     });
     body.push(h('tr', { class: 'total' }, [td(''), td('Total'), td(steps.length + ' steps over ' + r.hold_days + ' days on ' + money(dep) + '. Net ' + money(e.net) + '.'), td(money(r.gas_total_usd) + ' gas + ' + money(e.fee) + ' fees'), td(r.work_minutes + ' min hands-on'), td('', 'num')]));
     return panel('Farm plan', [table('mini plan', [th('Step', 'num'), 'When', 'What to do', 'Cost', 'Hands-on time', th('Tx', 'num')], body)], 'span12');
@@ -540,8 +577,8 @@
     return h('article', { id: 'main', class: 'detail' }, [
       h('section', { class: 'panel dhead span12' }, [
         h('div', null, [
-          h('a', { href: '#', class: 'back', text: '← Board', onclick: function (ev) { ev.preventDefault(); go(''); } }),
-          h('h2', null, [r.name + ' ', tier(r), ' ', pill(live(r).v)]),
+          h('a', { href: '#', class: 'back', text: '← Board', onclick: function (ev) { ev.preventDefault(); navigate(''); } }),
+          h('h2', null, [r.name + ' ', tierTag(r), ' ', pill(selectedEconomics(r).v)]),
           h('p', { class: 'rk' }, [h('b', { text: '#' + r.rank + ' of ' + D.rows.length }), ' · rank range ' + r.rank_lo + '–' + r.rank_hi + ' across resampled fits']),
           h('p', { class: 'dim', text: r.category + ' · ' + chains + ' · ' + ageText(r.age_days) + ' listed with no token' + (r.listed_at ? ' (since ' + r.listed_at + ')' : '') }),
         ]),
@@ -552,9 +589,10 @@
           h('span', { class: 'check ' + (check === r.implied_value_usd ? 'ok' : 'no'), text: (check === r.implied_value_usd ? '✓ recomputed in this page: ' : '✗ page gets ') + '$' + check.toLocaleString('en-US') }),
         ]),
       ]),
-      made(r), verdictPanel(r),
-      panel('Size curve · traded tokens, this protocol marked', [scatter(r), h('p', { class: 'say', text: 'Dots: ' + EV.comparable_count + ' tokens that trade. Line: fitted cap against TVL. Shaded: p25–p75 band. Ring: ' + r.name + ' at its value if it launches.' })], 'span7'),
-      peers(r), planPanel(r),
+      h('div', { class: 'col span7' }, [valueBuildUp(r), valueSensitivity(r),
+        panel('Size curve · traded tokens, this protocol marked', [scatter(r), h('p', { class: 'say', text: 'Dots: ' + EV.comparable_count + ' tokens that trade. Line: fitted cap against TVL. Shaded: p25–p75 band. Ring: ' + r.name + ' at its value if it launches.' })])]),
+      h('div', { class: 'col span5' }, [farmVerdict(r), peers(r)]),
+      farmPlanTable(r),
     ]);
   }
 
@@ -567,31 +605,31 @@
     var ln = EV.line;
     var pts = EV.scatter.map(function (p) { return { x: Math.log10(p.tvl), y: Math.log10(p.mcap) }; });
     if (mark) pts.push({ x: Math.log10(mark.tvl_usd), y: Math.log10(Math.max(1, mark.launch_value_usd)), m: true });
-    function fy(x) { return ln.intercept + ln.slope * x; }
+    function scatterY(x) { return ln.intercept + ln.slope * x; }
     var xs = pts.map(function (p) { return p.x; });
     var ys = pts.map(function (p) { return p.y; });
     var x0 = Math.min.apply(null, xs) - 0.12, x1 = Math.max.apply(null, xs) + 0.12;
-    var y0 = Math.min(Math.min.apply(null, ys), fy(x0) + EV.band.low), y1 = Math.max(Math.max.apply(null, ys), fy(x1) + EV.band.high);
+    var y0 = Math.min(Math.min.apply(null, ys), scatterY(x0) + EV.band.low), y1 = Math.max(Math.max.apply(null, ys), scatterY(x1) + EV.band.high);
     var pad = (y1 - y0) * 0.06;
     y0 -= pad; y1 += pad;
-    function X(x) { return (L + (x - x0) / (x1 - x0) * (W - L - R)).toFixed(1); }
-    function Y(y) { return (T + (y1 - y) / (y1 - y0) * (H - T - B)).toFixed(1); }
+    function xScale(x) { return (L + (x - x0) / (x1 - x0) * (W - L - R)).toFixed(1); }
+    function yScale(y) { return (T + (y1 - y) / (y1 - y0) * (H - T - B)).toFixed(1); }
     var k = [];
     for (var a = Math.ceil(x0); a <= x1; a += 1) {
-      k.push(se('line', { class: 'grid', x1: X(a), y1: T, x2: X(a), y2: H - B }), se('text', { x: X(a), y: H - B + 16, 'text-anchor': 'middle', text: logLabel(a) }));
+      k.push(svgNode('line', { class: 'grid', x1: xScale(a), y1: T, x2: xScale(a), y2: H - B }), svgNode('text', { x: xScale(a), y: H - B + 16, 'text-anchor': 'middle', text: logLabel(a) }));
     }
     for (var b = Math.ceil(y0); b <= y1; b += 1) {
-      k.push(se('line', { class: 'grid', x1: L, y1: Y(b), x2: W - R, y2: Y(b) }), se('text', { x: L - 6, y: Number(Y(b)) + 4, 'text-anchor': 'end', text: logLabel(b) }));
+      k.push(svgNode('line', { class: 'grid', x1: L, y1: yScale(b), x2: W - R, y2: yScale(b) }), svgNode('text', { x: L - 6, y: Number(yScale(b)) + 4, 'text-anchor': 'end', text: logLabel(b) }));
     }
-    k.push(se('text', { class: 'ax', x: (L + W - R) / 2, y: H - 6, 'text-anchor': 'middle', text: 'TVL (log scale)' }));
-    k.push(se('text', { class: 'ax', x: 14, y: (T + H - B) / 2, transform: 'rotate(-90 14 ' + (T + H - B) / 2 + ')', 'text-anchor': 'middle', text: 'Market cap (log)' }));
-    k.push(se('polygon', { class: 'band', points: [[x0, EV.band.high], [x1, EV.band.high], [x1, EV.band.low], [x0, EV.band.low]].map(function (q) { return X(q[0]) + ',' + Y(fy(q[0]) + q[1]); }).join(' ') }));
-    pts.forEach(function (p) { if (!p.m) k.push(se('circle', { class: 'dot', cx: X(p.x), cy: Y(p.y), r: 3 })); });
-    k.push(se('line', { class: 'fit', x1: X(x0), y1: Y(fy(x0)), x2: X(x1), y2: Y(fy(x1)) }));
+    k.push(svgNode('text', { class: 'ax', x: (L + W - R) / 2, y: H - 6, 'text-anchor': 'middle', text: 'TVL (log scale)' }));
+    k.push(svgNode('text', { class: 'ax', x: 14, y: (T + H - B) / 2, transform: 'rotate(-90 14 ' + (T + H - B) / 2 + ')', 'text-anchor': 'middle', text: 'Market cap (log)' }));
+    k.push(svgNode('polygon', { class: 'band', points: [[x0, EV.band.high], [x1, EV.band.high], [x1, EV.band.low], [x0, EV.band.low]].map(function (q) { return xScale(q[0]) + ',' + yScale(scatterY(q[0]) + q[1]); }).join(' ') }));
+    pts.forEach(function (p) { if (!p.m) k.push(svgNode('circle', { class: 'dot', cx: xScale(p.x), cy: yScale(p.y), r: 3 })); });
+    k.push(svgNode('line', { class: 'fit', x1: xScale(x0), y1: yScale(scatterY(x0)), x2: xScale(x1), y2: yScale(scatterY(x1)) }));
     pts.forEach(function (p) {
-      if (p.m) k.push(se('circle', { class: 'mark', cx: X(p.x), cy: Y(p.y), r: 7 }), se('text', { class: 'mlbl', x: Number(X(p.x)) + 11, y: Number(Y(p.y)) + 4, text: mark.name }));
+      if (p.m) k.push(svgNode('circle', { class: 'mark', cx: xScale(p.x), cy: yScale(p.y), r: 7 }), svgNode('text', { class: 'mlbl', x: Number(xScale(p.x)) + 11, y: Number(yScale(p.y)) + 4, text: mark.name }));
     });
-    return se('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Market cap against TVL for traded tokens, log scales, with the fitted line and p25–p75 band' }, k);
+    return svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Market cap against TVL for traded tokens, log scales, with the fitted line and p25–p75 band' }, k);
   }
 
   // ---------- other tabs ----------
@@ -603,15 +641,15 @@
     'Wrapped or versioned': 'Wrapped, staked or versioned copy of another protocol',
     Other: 'Not a pre-token protocol',
   };
-  function why(p) {
-    if (p[4] === 'Ranked') { var r = rowBy(p[0]); return 'Records no token; ranked #' + r.rank + ' at ' + money(r.implied_value_usd); }
+  function ledgerReason(p) {
+    if (p[4] === 'Ranked') { var r = rowBySlug(p[0]); return 'Records no token; ranked #' + r.rank + ' at ' + money(r.implied_value_usd); }
     if (p[4] === 'Records a token') return p[5] > 0 ? 'Token trades at ' + money(p[5]) + ' market cap; used as a priced comparable' : 'Records a token id or symbol but no market cap; not ranked, not a comparable';
     return WHY[p[4]] || WHY.Other;
   }
   function ledgerTab() {
     var q = state.lq.trim().toLowerCase();
     var list = D.all.filter(function (p) {
-      var s = SEG[segOf(p)][0];
+      var s = SEG[ledgerSegment(p)][0];
       if (state.ls && s.indexOf(state.ls) !== 0) return false;
       return !q || (p[1] + ' ' + p[3]).toLowerCase().indexOf(q) >= 0;
     });
@@ -619,15 +657,15 @@
     return h('div', { id: 'main' }, [
       accounting(),
       h('section', { class: 'controls' }, [h('div', { class: 'crow' }, [
-        seg([['', 'All ' + D.all.length]].concat(kinds.map(function (k) { return [k, k + ' ' + D.all.filter(function (p) { return SEG[segOf(p)][0].indexOf(k) === 0; }).length]; })), state.ls, function (v) { state.ls = v; }, 'data-ledger'),
+        segmentButtons([['', 'All ' + D.all.length]].concat(kinds.map(function (k) { return [k, k + ' ' + D.all.filter(function (p) { return SEG[ledgerSegment(p)][0].indexOf(k) === 0; }).length]; })), state.ls, function (v) { state.ls = v; }, 'data-ledger'),
         h('input', { id: 'lq', type: 'search', placeholder: 'Search name or category', 'aria-label': 'Search the ledger', value: state.lq, oninput: function (ev) { state.lq = ev.target.value; render(); } }),
         h('span', { class: 'shown' }, [h('b', { text: list.length + ' of ' + D.all.length }), ' protocols, largest TVL first']),
       ])]),
       table('board ledger', ['Protocol', 'Category', th('TVL', 'num'), 'Status', 'Why'], list.map(function (p) {
-        var s = segOf(p);
-        return h('tr', { class: s < 2 ? 'row' : null, onclick: s < 2 ? function () { go(p[0]); } : null }, [
+        var s = ledgerSegment(p);
+        return h('tr', { class: s < 2 ? 'row' : null, onclick: s < 2 ? function () { navigate(p[0]); } : null }, [
           td(p[1], 'name'), td(p[3] || '—', 'dim'), td(money(p[2]), 'num'),
-          h('td', null, [tag(s === 2 ? 'Priced comparable' : SEG[s][0].split(' · ')[0], s < 2 ? 'accent' : s < 4 ? 'neutral' : 'no')]), td(why(p), 'dim'),
+          h('td', null, [tag(s === 2 ? 'Priced comparable' : SEG[s][0].split(' · ')[0], s < 2 ? 'accent' : s < 4 ? 'neutral' : 'no')]), td(ledgerReason(p), 'dim'),
         ]);
       })),
     ]);
@@ -661,7 +699,7 @@
     var keep = active && active.id ? active.id : '';
     var pos = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
     var hash = route();
-    var row = rowBy(hash);
+    var row = rowBySlug(hash);
     var tab = row ? '' : ({ ledger: 1, comps: 1, model: 1 }[hash] ? hash : '');
     var kids = [header()];
     if (row) kids.push(tabs(''), detail(row));
