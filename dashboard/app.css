@@ -185,7 +185,7 @@ caption.fn { text-align: left; caption-side: top; padding: 0 8px 4px; }
 .farm-plan td { vertical-align: top; }
 .farm-plan th:nth-child(3) { width: 49%; }
 .farm-plan th:nth-child(4) { width: 21%; }
-.exit-trigger { margin: 10px 0 0; padding-left: 10px; border-left: 2px solid var(--accent); font-size: 0.875rem; }
+.stop-adding { margin: 10px 0 0; padding-left: 10px; border-left: 2px solid var(--accent); font-size: 0.875rem; }
 .scenarios tbody { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
 .scenarios tr { display: grid; grid-template-rows: 1fr auto; }
 .scenarios td.num { text-align: left; }

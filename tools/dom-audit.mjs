@@ -96,21 +96,24 @@ const GAPS = `(() => {
   return bad;
 })()`;
 
-// Runs inside the detail page. Multiply the numbers a reader can copy from the table.
-function reconcilePrintedFigure() {
+// Each multiplier shows three significant digits; its data element retains the model factor.
+function reconcileRunningFigure() {
   const slug = decodeURIComponent(location.hash.slice(1));
   const row = window.RADAR.rows.find(r => r.slug === slug);
   const lines = [...document.querySelectorAll('.build-up tbody tr')];
-  if (!row || lines.length !== 6 || document.querySelector('.detail h2')?.textContent !== row.name) return null;
+  if (!row || lines.length !== 5 || document.querySelector('.detail h2')?.textContent !== row.name) return null;
   const dollars = line => Number(line.cells[2].textContent.replace(/[$,]/g, ''));
   let product = dollars(lines[0]);
-  if (product !== row.tvl_usd) return null;
-  for (const line of lines) {
-    const factor = line.cells[1].textContent;
-    if (factor !== '—') product *= Number(factor.replace(/^×/, ''));
+  if (product !== row.tvl_usd || dollars(lines[2]) !== row.launch_value_usd) return null;
+  const factors = [Math.exp(row.log_implied) / row.tvl_usd, row.carry, row.p_token];
+  for (const [i, expected] of factors.entries()) {
+    const line = lines[i + 1];
+    const factor = line.cells[1].querySelector('data');
+    if (!factor || Number(factor.value) !== expected || factor.textContent !== '×' + expected.toPrecision(3)) return null;
+    product *= Number(factor.value);
     if (Math.round(product) !== dollars(line)) return null;
   }
-  return Math.round(product) === row.implied_value_usd ? slug : null;
+  return Math.round(product) === row.implied_value_usd && dollars(lines[4]) === row.implied_value_usd ? slug : null;
 }
 
 let ws;
@@ -188,7 +191,7 @@ try {
     if (name === 'detail') {
       const gaps = await evalJs(GAPS);
       report('panel-gap', gaps.length === 0, gaps.join(' | '));
-      const bounds = await evalJs(`['.build-up', '.peer-prices', '.farm-plan', '.sensitivity', '.break-evens', '.exit-trigger', 'svg.chart', '.scenarios'].map(sel => {
+      const bounds = await evalJs(`['.build-up', '.peer-prices', '.farm-plan', '.sensitivity', '.break-evens', '.stop-adding', 'svg.chart', '.scenarios'].map(sel => {
         const el = document.querySelector(sel);
         if (!el) return { sel, visible: false };
         const rect = (el.matches('table, svg') ? el.closest('.panel') : el).getBoundingClientRect();
@@ -301,12 +304,12 @@ try {
   for (const slug of slugs) {
     await send('Page.navigate', { url: pageUrl + '#' + encodeURIComponent(slug) });
     const result = await send('Runtime.evaluate', {
-      expression: `new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done((${reconcilePrintedFigure})()))))`,
+      expression: `new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done((${reconcileRunningFigure})()))))`,
       awaitPromise: true, returnByValue: true,
     });
     if (result.result?.value !== slug) mismatches.push(slug);
   }
-  report('printed-products', mismatches.length === 0, `${slugs.length - mismatches.length}/${slugs.length} rows` + (mismatches.length ? ': ' + mismatches.join(', ') : ''));
+  report('running-products', mismatches.length === 0, `${slugs.length - mismatches.length}/${slugs.length} rows` + (mismatches.length ? ': ' + mismatches.join(', ') : ''));
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();
   chrome.kill('SIGKILL');

@@ -719,7 +719,8 @@
   function valueBuild(row) {
     var e = DATA.evidence;
     var anchor = Math.exp(row.log_implied);
-    var factor = n => '×' + Number(n.toPrecision(11));
+    var factor = n => h('data', { value: n, text: '×' + n.toPrecision(3), title: 'Full precision: ×' + n });
+    var lowestBrier = Math.min(...e.odds_terms.map(t => t.brier));
     var weekly = row.change_7d === null ? 'Unreported; neutral carry' : row.change_7d.toFixed(2) + '% vs ' + DATA.median_change_7d.toFixed(2) + '% median';
     var tested = ['flat multiple ' + times(e.flat.median) + ' LOO', 'grouped median ' + times(e.baseline.median) + ' LOO',
       'walk-forward fit ' + times(e.heldout.walk_median) + ' on ' + e.walk_test + ' later listings'];
@@ -731,16 +732,16 @@
       detailTable('build-up', ['Step', 'Multiplier', 'Running value', 'Evidence'], [
         ['TVL', '—', cash(row.tvl_usd), 'Snapshot · ' + DATA.as_of],
         ['Size curve', factor(anchor / row.tvl_usd), cash(anchor), 'Log-TVL anchor · β ' + e.beta[1].toFixed(4) + '; leave-one-out median miss ' + times(e.heldout.loo_median) + ' vs ' + times(e.flat.median) + ' flat'],
-        ['7-day carry', factor(row.carry), cash(anchor * row.carry), weekly + '; clamp ±' + pct(DATA.carry_cap)],
-        ['If a token launches', '—', cash(row.launch_value_usd), 'Before launch odds'],
+        ['7-day carry', factor(row.carry), cash(anchor * row.carry), 'Value if a token launches. ' + weekly + '; clamp ±' + pct(DATA.carry_cap)],
         ['Token odds', factor(row.p_token), cash(anchor * row.carry * row.p_token), 'Brier ' + DATA.odds.brier.toFixed(4) + ' vs ' + DATA.odds.base_brier.toFixed(4) + ' base'],
-        ['Implied value', '—', cash(row.implied_value_usd), 'Launch × odds, rounded to the dollar'],
+        ['Implied value', '—', cash(row.implied_value_usd), 'Full-precision product, rounded to the dollar'],
       ]),
       h('p', { class: 'detail-note tested', text: 'Tested, not used: ' + tested.join('; ') + '.' }),
       h('ol', { class: 'ladder' }, e.odds_terms.map(function (t, i, terms) {
-        var status = i === 0 ? 'baseline' : t.brier <= terms[i - 1].brier ? 'lower Brier' : 'higher Brier';
-        if (i === terms.length - 1) status += '; used for odds';
-        return h('li', { text: t.term + ' · Brier ' + t.brier.toFixed(4) + ' · AUC ' + t.auc.toFixed(4) + ' · ' + status });
+        var label = t.term + ' · Brier ' + t.brier.toFixed(4) + ' · AUC ' + t.auc.toFixed(4);
+        if (t.brier === lowestBrier) label += ' · lowest held-out Brier';
+        if (i === terms.length - 1) label += ' · full ' + DATA.odds.model + ' used for token odds';
+        return h('li', { text: label });
       })),
     ]);
   }
@@ -752,8 +753,8 @@
     var rows = list.map(function ({ c }) {
       var cap = DATA.evidence.scatter.find(p => p.slug === c.slug).heldout_cap_usd;
       var ratio = cap / c.mcap_usd;
-      var miss = cap === null ? '—' : '×' + Math.max(ratio, 1 / ratio).toFixed(2) + (ratio >= 1 ? ' over' : ' under');
-      return [c.name, c.category, money(c.tvl_usd), money(c.mcap_usd), times(c.mcap_tvl), cap === null ? '—' : money(cap), miss];
+      var miss = cap === null ? '—' : '×' + Math.max(ratio, 1 / ratio).toPrecision(3) + (ratio >= 1 ? ' over' : ' under');
+      return [c.name, c.category, money(c.tvl_usd), money(c.mcap_usd), c.mcap_tvl.toPrecision(3) + '×', cap === null ? '—' : money(cap), miss];
     });
     return panel('Nearest priced peers', [detailTable('peer-prices', ['Peer', 'Category', 'TVL', 'Market cap', 'Cap/TVL', 'Held-out model', 'Miss'], rows,
       'Same category first, then nearest log TVL. Each prediction leaves that peer out of the fit.')]);
@@ -786,16 +787,23 @@
     var steps = planSteps(row);
     var paid = steps.map(s => Math.round(s.committed_gas_usd / row.gas_per_tx_usd));
     var committed = paid.reduce((sum, tx) => sum + tx, 0);
-    var reserve = Math.round(row.gas_total_usd / row.gas_per_tx_usd) - row.gas_tx_count;
-    var caption = row.primary_chain + ' · ' + cash(row.gas_per_tx_usd, 2) + ' per TX · ' + row.gas_tx_count + ' action TX budgeted + ' + reserve + ' weekly TX reserved';
-    if (committed !== row.gas_tx_count) caption += '; ' + committed + ' committed in the steps';
+    var caption = row.primary_chain + ' · ' + cash(row.gas_per_tx_usd, 2) + ' per TX · ' + committed + ' committed TX.';
+    if (steps.some(s => s.role === 'weekly')) {
+      var checks = Math.max(1, Math.round(row.hold_days / 7));
+      caption += ' Weekly checks: ' + checks + ' (optional TX; send only if needed).';
+    }
+    if (committed !== row.gas_tx_count) caption += ' Net budgets ' + row.gas_tx_count + ' action TX.';
     var rows = steps.map((s, i) => [i + 1, whenLabel(s.role, row.hold_days), s.act, s.cost, s.time, paid[i]]);
     var week = DATA.exit_week;
-    var trigger = week.change_7d === null ? 'No weekly TVL changes reported.' : 'stop adding if TVL falls below ' + cash(row.tvl_usd * (1 + week.change_7d / 100)) +
-      ' (a ' + week.percentile + 'th-percentile weekly drop, ' + week.change_7d.toFixed(2).replace('-', '−') + '%).';
+    var stopAdding = week.change_7d === null ? 'No weekly TVL changes reported.' : 'stop adding (not withdraw) if TVL falls below ' + cash(row.tvl_usd * (1 + week.change_7d / 100)) +
+      ', a ' + week.percentile + 'th-percentile weekly drop (' + week.change_7d.toFixed(2).replace('-', '−') + '%).';
+    var exitStep = steps.findLastIndex(s => s.role === 'hold' || s.role === 'close') + 1;
+    var fraction = DATA.exit_tvl_fraction;
+    var exitTvl = Math.round(row.tvl_usd * fraction).toLocaleString('en-US', { notation: 'compact', maximumSignificantDigits: 3 });
+    var withdrawal = ' Step ' + exitStep + "'s " + Math.round((1 - fraction) * 100) + '% drop ($' + exitTvl + ') remains the withdrawal exit.';
     return panel('Farm plan', [
-      detailTable('farm-plan', ['#', 'When', 'What to do', 'Cost', 'Hands-on', 'TX'], rows, caption + '. TX counts committed sends only.'),
-      h('p', { class: 'exit-trigger' }, [h('strong', { text: 'Exit trigger: ' }), trigger]),
+      detailTable('farm-plan', ['#', 'When', 'What to do', 'Cost', 'Hands-on', 'TX'], rows, caption),
+      h('p', { class: 'stop-adding' }, [h('strong', { text: 'Stop-adding line: ' }), stopAdding, withdrawal]),
     ]);
   }
 
@@ -806,7 +814,7 @@
     var age = ageMove(row.age_days), up = tvlMove(row.tvl_usd, true), half = tvlMove(row.tvl_usd, false);
     var cases = [['As recorded', at()], [up.label, at(up.tvl)], [half.label, at(half.tvl)], ['7D 0%', at(undefined, 0)], [age.label, at(undefined, undefined, age.age)]];
     var drop = DATA.exit_week.change_7d;
-    if (drop !== null) cases.push(['At the exit trigger', at(row.tvl_usd * (1 + drop / 100))]);
+    if (drop !== null) cases.push(['At the stop-adding line', at(row.tvl_usd * (1 + drop / 100))]);
     return panel('What moves the value', [h('table', { class: 'scenarios', 'aria-label': 'Implied value by scenario' }, [
       h('tbody', null, cases.map(([label, value], i) => h('tr', { class: i === 0 ? 'as-recorded' : '' }, [
         h('th', { scope: 'row', text: label }), h('td', { class: 'num', text: value }),
