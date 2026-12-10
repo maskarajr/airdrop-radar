@@ -492,7 +492,7 @@
       ['TVL −' + Math.round((1 - frac) * 100) + '%', impliedValue(r.tvl_usd * frac, r.change_7d, r.age_days, r.category)],
       ['TVL ×2', impliedValue(r.tvl_usd * 2, r.change_7d, r.age_days, r.category)],
       ['7-day change at 0%', impliedValue(r.tvl_usd, 0, r.age_days, r.category)],
-      ['One more year without a token', r.age_days === null ? null : impliedValue(r.tvl_usd, r.change_7d, r.age_days + 365, r.category)],
+      ['One year older (older peers record a token more often)', r.age_days === null ? null : impliedValue(r.tvl_usd, r.change_7d, r.age_days + 365, r.category)],
     ];
     return panel('What moves the value', [
       table('mini', ['Case', th('Implied value', 'num'), th('Change', 'num')], cases.map(function (c, i) {
@@ -589,10 +589,9 @@
           h('span', { class: 'check ' + (check === r.implied_value_usd ? 'ok' : 'no'), text: (check === r.implied_value_usd ? '✓ recomputed in this page: ' : '✗ page gets ') + '$' + check.toLocaleString('en-US') }),
         ]),
       ]),
-      h('div', { class: 'col span7' }, [valueBuildUp(r), valueSensitivity(r),
-        panel('Size curve · traded tokens, this protocol marked', [scatter(r), h('p', { class: 'say', text: 'Dots: ' + EV.comparable_count + ' tokens that trade. Line: fitted cap against TVL. Shaded: p25–p75 band. Ring: ' + r.name + ' at its value if it launches.' })])]),
-      h('div', { class: 'col span5' }, [farmVerdict(r), peers(r)]),
-      farmPlanTable(r),
+      h('div', { class: 'col span8' }, [valueBuildUp(r),
+        panel('Size curve · traded tokens, this protocol marked', [scatter(r), h('p', { class: 'say', text: 'Dots: ' + EV.comparable_count + ' tokens that trade. Line: fitted cap against TVL. Shaded: p25–p75 band. Ring: ' + r.name + ' at its value if it launches.' })]), farmPlanTable(r)]),
+      h('div', { class: 'col span4' }, [farmVerdict(r), peers(r), valueSensitivity(r)]),
     ]);
   }
 
@@ -601,7 +600,7 @@
     return v >= 1e9 ? '$' + Math.round(v / 1e9) + 'B' : v >= 1e6 ? '$' + Math.round(v / 1e6) + 'M' : v >= 1e3 ? '$' + Math.round(v / 1e3) + 'k' : '$' + Math.round(v);
   }
   function scatter(mark) {
-    var W = 820, H = mark ? 300 : 420, L = 64, R = 16, T = 12, B = 44;
+    var W = 820, H = mark ? 200 : 420, L = 64, R = 16, T = 12, B = 44;
     var ln = EV.line;
     var pts = EV.scatter.map(function (p) { return { x: Math.log10(p.tvl), y: Math.log10(p.mcap) }; });
     if (mark) pts.push({ x: Math.log10(mark.tvl_usd), y: Math.log10(Math.max(1, mark.launch_value_usd)), m: true });

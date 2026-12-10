@@ -179,3 +179,4 @@ ul.say { margin: 0; padding-left: 18px; display: flex; flex-direction: column; g
 .never td.name { font-weight: 600; white-space: nowrap; }
 .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .farm small.math { color: var(--text); opacity: 0.85; }
+.span4 .mini th, .span4 .mini td { padding-left: 4px; padding-right: 4px; letter-spacing: 0; }
