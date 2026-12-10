@@ -399,6 +399,7 @@
         h('input', { id: 'q', type: 'search', placeholder: 'Search name, category, chain', 'aria-label': 'Search', value: state.q, oninput: function (ev) { state.q = ev.target.value; render(); } }),
       ]),
       h('div', { class: 'crow' }, [
+        h('span', { class: 'sandbox', text: 'Sandbox: deposit and drop share rerun every verdict, net and net/hour; ranks and implied values do not move.' }),
         h('span', { class: 'field' }, [h('span', { text: 'Deposit' }), segmentButtons([['1000', '$1k'], ['10000', '$10k']], state.deposit, function (v) { state.deposit = v; }, 'data-dep')]),
         h('span', { class: 'field' }, [h('span', { text: 'Drop share' }), segmentButtons([[0.035, '3.5%'], [0.07, '7%'], [0.14, '14%']], state.share, function (v) { state.share = v; }, 'data-share')]),
       ].concat(chips, [
@@ -509,7 +510,7 @@
         if (c[1] === null) return h('tr', null, [td(c[0]), td('—', 'num'), td('no listing date', 'num dim')]);
         var d = c[1] - base;
         return h('tr', { class: i ? null : 'total' }, [td(c[0]), td(money(c[1]), 'num'),
-          td(i ? signed(d / base * 100, 1) + '% (' + (d < 0 ? '−' : '+') + money(Math.abs(d)) + ')' : '—', 'num ' + (d > 0 ? 'up' : d < 0 ? 'down' : ''))]);
+          td(i ? signed(d / base * 100, d !== 0 && Math.abs(d / base * 100) < 0.05 ? 2 : 1) + '% (' + (d < 0 ? '−' : '+') + money(Math.abs(d)) + ')' : '—', 'num ' + (d > 0 ? 'up' : d < 0 ? 'down' : ''))]);
       })),
       h('p', { class: 'say', text: 'Each line reruns impliedValue() in this page with one input changed and the rest as recorded.' }),
     ]);

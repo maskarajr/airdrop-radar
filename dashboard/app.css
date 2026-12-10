@@ -98,6 +98,7 @@ td { border-bottom: 1px solid rgba(43, 53, 65, 0.6); }
 
 .controls { display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 16px; }
 .crow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.sandbox { flex-basis: 100%; color: var(--dim); font-size: 14px; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
 .seg button { background: var(--raise); color: var(--dim); border: 0; border-right: 1px solid var(--line); font: 600 14px var(--sans); padding: 6px 12px; cursor: pointer; }
 .seg button:last-child { border-right: 0; }
