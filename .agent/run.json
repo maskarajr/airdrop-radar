@@ -1,8 +1,20 @@
 {
-  "harness": "cursor-cloud-agent",
-  "harness_version": "2026-11-23",
-  "provider": "xai",
-  "model": "cursor-grok-4.6",
+  "harness": "claude-code",
+  "harness_version": "2.1.337",
+  "provider": "anthropic",
+  "model": "claude-opus-5-5",
   "effort": "default",
-  "mcp_servers": ["cursor-cloud"]
+  "mcp_servers": ["claude_ai_Claude_Docs", "claude_ai_Google_Drive", "pencil"],
+  "session": "r12: presentation-only rework of dashboard/, tools/screenshot.mjs and screenshots/, plus a data-only ledger list in main.ts",
+  "earlier_sessions": [
+    {
+      "rounds": "r6 to r7b (three sessions, commits up to 9e95e13)",
+      "harness": "cursor-cloud-agent",
+      "harness_version": "2026-11-23",
+      "provider": "xai",
+      "model": "cursor-grok-4.6",
+      "effort": "default",
+      "mcp_servers": ["cursor-cloud"]
+    }
+  ]
 }

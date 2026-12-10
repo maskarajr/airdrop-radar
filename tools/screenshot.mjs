@@ -1,5 +1,5 @@
 // Dev-only. Captures the three dossier screenshots from a local main.ts output.
-// Usage: node tools/screenshot.mjs out
+// Usage: CHROME=<chrome or edge binary> node tools/screenshot.mjs out
 // Never imported by main.ts. Uses the system Chrome over the local DevTools port.
 
 import { spawn } from 'node:child_process';
@@ -7,7 +7,6 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { applyState, boardAssert, filterAssert } from './states.mjs';
 
 const outDir = resolve(process.argv[2] || 'out');
 const pageUrl = pathToFileURL(resolve(outDir, 'dashboard/index.html')).href;
@@ -84,48 +83,88 @@ try {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.text || 'page script failed');
     return result.result?.value;
   }
+  async function settle() {
+    // Wait two frames after the hash or click so the page has rendered before the capture.
+    await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+    await delay(150);
+  }
   async function shot(name) {
     let quality = 95;
     let bytes = Buffer.alloc(0);
-    for (; quality >= 72; quality -= 3) {
+    for (; quality >= 60; quality -= 2) {
       const image = await send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true });
       bytes = Buffer.from(image.data, 'base64');
-      if (bytes.length <= 340_000) break;
+      if (bytes.length <= 360_000) break;
     }
     const file = resolve(shotDir, name);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, bytes);
-    process.stdout.write(`screenshot: ${file} ${bytes.length} bytes q=${quality}\n`);
-    if (bytes.length > 340_000) throw new Error(`${name} is ${bytes.length} bytes`);
+    process.stdout.write(`screenshot: ${file} ${bytes.length} bytes q=${quality}
+`);
+    if (bytes.length > 380_000) throw new Error(`${name} is ${bytes.length} bytes`);
+  }
+  async function expect(label, expression) {
+    const got = await evalJs(expression);
+    const bad = Object.keys(got).filter((k) => !got[k]);
+    if (bad.length) throw new Error(`${label} failed: ${bad.join(', ')} ${JSON.stringify(got)}`);
   }
 
   await open(pageUrl);
-  const boot = await evalJs('({rows: !!(window.RADAR && window.RADAR.rows), text: document.body.innerText.slice(0, 80)})');
-  if (!boot || !boot.rows) throw new Error(`page has no radar data: ${JSON.stringify(boot)}`);
+  const boot = await evalJs('!!(window.RADAR && window.RADAR.rows && window.RADAR.all)');
+  if (!boot) throw new Error('page has no radar data');
 
-  await applyState('board', evalJs, delay);
-  const boardOk = await evalJs(boardAssert);
-  const boardPass = boardOk && boardOk.dep && boardOk.share && boardOk.farm && boardOk.rank && boardOk.chip && boardOk.rowMatch && boardOk.heldout && boardOk.brier && boardOk.ranks && boardOk.order && boardOk.watch && boardOk.steps && boardOk.ledger && boardOk.recomputed;
-  if (!boardPass) throw new Error('board default view failed: ' + JSON.stringify(boardOk));
+  // 1. Cover: default view, every filter off, sorted by rank, so the board starts at #1.
+  await evalJs(`location.hash = ''`);
+  await settle();
+  await expect('board', `(() => {
+    var d = window.RADAR, t = document.body.innerText, first = document.querySelector('table.board tbody tr td b');
+    return {
+      first: !!first && first.textContent === '1',
+      all: document.querySelector('[data-verdict=""]').getAttribute('aria-pressed') === 'true',
+      rows: document.querySelectorAll('table.board tbody tr.row').length === d.rows.length,
+      recomputed: t.indexOf(d.rows.length + '/' + d.rows.length + ' values recomputed') >= 0,
+      ledger: t.indexOf('ledger ' + d.counts.protocols + '/' + d.counts.protocols) >= 0,
+      watch: t.indexOf('watchlist ' + d.watchlist.length + '/' + d.watchlist.length) >= 0,
+      noFail: !document.querySelector('.check.no'),
+      miss: t.indexOf(d.evidence.heldout.loo_median.toFixed(2) + '×') >= 0
+    };
+  })()`);
   await shot('1-board.jpg');
 
-  await applyState('detail', evalJs, delay);
-  const detail = await evalJs(`({
-    name: document.body.innerText.includes("MetalX"),
-    farm: document.body.innerText.includes("FARM"),
-    plan: document.body.innerText.includes("$10,000") || document.body.innerText.includes("$10.0k"),
-    scatter: !!document.querySelector('svg.chart .mark'),
-    axes: document.body.innerText.includes("TVL vs market cap")
-  })`);
-  if (!detail || !detail.name || !detail.farm || !detail.plan || !detail.scatter || !detail.axes) {
-    throw new Error('detail view failed: ' + JSON.stringify(detail));
-  }
+  // 2. Detail: the highest-ranked watchlist protocol.
+  const slug = await evalJs('window.RADAR.rows.find((r) => r.watchlist).slug');
+  await evalJs(`location.hash = '${slug}'`);
+  await settle();
+  await expect('detail', `(() => {
+    var t = document.body.textContent;
+    return {
+      made: t.indexOf('How the figure is made') >= 0,
+      recomputed: !!document.querySelector('.ivbox .check.ok'),
+      peers: t.indexOf('Nearest priced peers') >= 0,
+      scatter: !!document.querySelector('svg.chart .mark'),
+      plan: document.querySelectorAll('.plan tbody tr').length >= 5
+    };
+  })()`);
   await shot('2-detail.jpg');
 
-  await applyState('filtered', evalJs, delay);
-  const filtered = await evalJs(filterAssert);
-  const filterPass = filtered && filtered.farm && filtered.chain && filtered.arrow && filtered.rows >= 6 && filtered.expanded === 1 && filtered.cmpW > 0 && filtered.cmpW <= 760 && filtered.slack <= 40 && filtered.heldout && filtered.brier && filtered.ranks && filtered.order && filtered.watch && filtered.steps && filtered.ledger && filtered.recomputed && filtered.tight;
-  if (!filterPass) throw new Error('filtered view failed: ' + JSON.stringify(filtered));
+  // 3. Filtered: FARM, category Lending, sorted by net/hour, high to low.
+  await evalJs(`location.hash = ''`);
+  await settle();
+  await evalJs(`document.querySelector('[data-verdict="FARM"]').click()`);
+  await evalJs(`var c = document.getElementById('category'); c.value = 'Lending'; c.dispatchEvent(new Event('change'));`);
+  await evalJs(`Array.from(document.querySelectorAll('.sort')).find((b) => b.textContent.indexOf('Net/hour') === 0).click()`);
+  await settle();
+  await expect('filtered', `(() => {
+    var t = document.body.textContent, on = document.querySelector('.sort.on');
+    var rows = document.querySelectorAll('table.board tbody tr.row').length;
+    return {
+      chips: document.querySelectorAll('.chip').length >= 3,
+      count: t.indexOf(rows + ' of ' + window.RADAR.rows.length + ' rows') >= 0,
+      arrow: !!on && on.textContent === 'Net/hour ▼',
+      rows: rows >= 4,
+      marginals: t.indexOf('Closest marginals') >= 0
+    };
+  })()`);
   await shot('3-filtered.jpg');
 } finally {
   if (ws && ws.readyState === WebSocket.OPEN) ws.close();

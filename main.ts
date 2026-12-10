@@ -16,7 +16,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildLedger, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -53,7 +53,12 @@ if (issue !== null) {
 
 mkdirSync(out, { recursive: true, mode: 0o755 });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`, { mode: 0o644 });
-writeFileSync(join(out, 'data.js'), dataScript(radar), { mode: 0o644 });
+// Page-only ledger: every protocol with the label buildLedger gives it, largest TVL first. board.json does not change.
+const onBoard = new Set(board.map((row) => row.slug));
+const all = snapshot.protocols
+  .map((p) => [p.slug, p.name, Math.round(p.tvl_usd), p.category ?? '', buildLedger({ ...snapshot, protocols: [p] }, onBoard)[0]!.label, p.mcap_usd ?? 0] as const)
+  .sort((a, b) => b[2] - a[2] || (a[0] < b[0] ? -1 : 1));
+writeFileSync(join(out, 'data.js'), dataScript({ ...radar, all } as typeof radar), { mode: 0o644 });
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
 function copyFiles(from: string, to: string): string[] {
